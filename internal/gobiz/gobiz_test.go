@@ -275,6 +275,13 @@ func TestMapTransactionsItemTidakValidDilewati(t *testing.T) {
 }
 
 func TestSessionSaveLoadTanpaHPOTP(t *testing.T) {
+	// DIPERBARUI (perubahan perilaku disengaja, kontrak §12/§5):
+	// file sesi kini WAJIB terenkripsi AES-256-GCM (kunci dari env
+	// GOBIZ_SESSION_KEY). Tes lama yang memanggil Save/Load tanpa
+	// kunci tidak lagi valid — kunci tes di-set di sini, dan file
+	// mentah harus berupa ciphertext (bukan JSON token plaintext).
+	_, keyB64 := testSessionKey(t)
+	t.Setenv("GOBIZ_SESSION_KEY", keyB64)
 	dir := t.TempDir()
 	path := filepath.Join(dir, ".gobiz-session.json")
 	session := &Session{
@@ -292,9 +299,9 @@ func TestSessionSaveLoadTanpaHPOTP(t *testing.T) {
 		t.Fatalf("loaded = %+v", loaded)
 	}
 	content, _ := os.ReadFile(path)
-	for _, forbidden := range []string{"phone", "otp", "0812"} {
-		if strings.Contains(strings.ToLower(string(content)), forbidden) {
-			t.Fatalf("file sesi mengandung %q, tidak boleh", forbidden)
+	for _, forbidden := range []string{"ACCESS-TEST", "REFRESH-TEST", "accessToken", "phone", "otp", "0812"} {
+		if strings.Contains(string(content), forbidden) {
+			t.Fatalf("file sesi mengandung %q, tidak boleh (harus ciphertext)", forbidden)
 		}
 	}
 	if _, err := LoadSession(filepath.Join(dir, "tidak-ada.json")); err != nil {

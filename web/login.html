@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Login — Poller GoBiz</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #f4f4f2; color: #1a1a1a; }
+  header { background: #1a1a1a; color: #fff; padding: 16px; }
+  header h1 { margin: 0 0 4px; font-size: 20px; }
+  header p { margin: 0; font-size: 13px; color: #ccc; }
+  main { max-width: 480px; margin: 0 auto; padding: 16px; }
+  .card { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+  .card h2 { margin: 0 0 8px; font-size: 17px; }
+  .card p.note { color: #555; font-size: 13px; }
+  button { background: #1a1a1a; color: #fff; border: 0; border-radius: 6px; padding: 10px 14px; cursor: pointer; font-size: 14px; }
+  button:disabled { opacity: 0.6; cursor: default; }
+  label { display: block; font-size: 13px; margin: 10px 0 4px; }
+  input { width: 100%; padding: 10px; border: 1px solid #999; border-radius: 6px; font-size: 15px; }
+  .error { color: #9a1b1b; font-size: 14px; }
+  @media (max-width: 600px) {
+    main { padding: 12px; }
+    header h1 { font-size: 18px; }
+    button { width: 100%; margin-top: 8px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Poller GoBiz</h1>
+  <p>Login untuk membuka dashboard.</p>
+</header>
+<main>
+  <section class="card">
+    <h2>Login</h2>
+    <p class="note">Masuk dengan username dan password akun dashboard Anda. Akun hanya dibuat oleh admin.</p>
+    <form id="login-form">
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" autocomplete="username" required autofocus>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+      <p><button id="btn-login" type="submit">Masuk</button></p>
+    </form>
+    <p id="login-msg" class="error" role="alert"></p>
+  </section>
+</main>
+<script>
+  document.getElementById("login-form").addEventListener("submit", async function (event) {
+    event.preventDefault();
+    var msg = document.getElementById("login-msg");
+    var btn = document.getElementById("btn-login");
+    var username = document.getElementById("username").value;
+    var password = document.getElementById("password").value;
+    if (!username.trim() || !password) {
+      msg.textContent = "Username dan password wajib diisi.";
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = "Masuk…";
+    msg.textContent = "";
+    try {
+      var res = await fetch("/auth/login", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ username: username, password: password }),
+      });
+      var data = {};
+      try { data = await res.json(); } catch (e) { data = {}; }
+      if (res.ok) {
+        window.location.href = "/";
+        return;
+      }
+      if (res.status === 401) {
+        msg.textContent = "Username atau password salah.";
+      } else if (res.status === 400) {
+        msg.textContent = "Username dan password wajib diisi.";
+      } else if (res.status === 429) {
+        msg.textContent = data.error || "Terlalu banyak percobaan, coba lagi nanti.";
+      } else {
+        msg.textContent = "Login gagal. Coba lagi.";
+      }
+    } catch (e) {
+      msg.textContent = "Tidak bisa menghubungi server. Periksa koneksi lalu coba lagi.";
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Masuk";
+    }
+  });
+</script>
+</body>
+</html>

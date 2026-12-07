@@ -33,6 +33,7 @@ package store
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -59,6 +60,38 @@ type Claim struct {
 	ClaimedAt     string `json:"claimed_at"`
 }
 
+// --- User system (desain §6, handoff BA §4) ---
+//
+// User adalah akun dashboard (dibuat admin / CLI, tanpa registrasi
+// publik). Password HANYA sebagai hash bcrypt — tidak ada password
+// plaintext, tidak ada password default.
+//
+// Session adalah sesi login: id-nya SHA-256 dari token acak
+// (BUKAN token plaintext); token aslinya hanya ada di cookie
+// browser. Bila DATABASE_URL kosong (MemoryStore), sesi hilang saat
+// restart.
+
+// User adalah satu akun dashboard.
+type User struct {
+	ID           string     `gorm:"primaryKey" json:"id"`
+	Username     string     `gorm:"uniqueIndex;not null" json:"username"`
+	PasswordHash string     `gorm:"not null" json:"-"`
+	Role         string     `gorm:"not null" json:"role"`
+	Disabled     bool       `gorm:"not null;default:false" json:"disabled"`
+	CreatedAt    time.Time  `gorm:"not null" json:"created_at"`
+	LastLoginAt  *time.Time `json:"last_login_at"`
+}
+
+// Session adalah satu sesi login user.
+type Session struct {
+	ID         string    `gorm:"primaryKey" json:"id"`
+	UserID     string    `gorm:"not null;index" json:"user_id"`
+	ExpiresAt  time.Time `gorm:"not null" json:"expires_at"`
+	CreatedAt  time.Time `gorm:"not null" json:"created_at"`
+	LastSeenAt time.Time `gorm:"not null" json:"last_seen_at"`
+	UserAgent  string    `json:"user_agent"`
+}
+
 // Store adalah antarmuka store yang dipakai reserve dan server.
 // Implementasinya: MemoryStore (tes/demo) atau PostgresStore (produksi).
 type Store interface {
@@ -73,6 +106,18 @@ type Store interface {
 	IsClaimed(transactionID string) (bool, error)
 	ListClaimed() ([]string, error)
 	ListClaims() ([]*Claim, error)
+	// --- User system (desain §6) ---
+	CreateUser(u *User) error
+	GetUserByUsername(username string) (*User, error)
+	GetUserByID(id string) (*User, error)
+	ListUsers() ([]*User, error)
+	UpdateUser(u *User) error
+	CountEnabledAdmins() (int64, error)
+	CreateSession(s *Session) error
+	GetSessionByID(id string) (*Session, error)
+	UpdateSession(s *Session) error
+	DeleteSession(id string) error
+	DeleteSessionsByUser(userID string) error
 	Close() error
 }
 
@@ -85,6 +130,9 @@ type MemoryStore struct {
 	mu           sync.Mutex
 	reservations map[string]*Reservation
 	claims       map[string]*Claim
+	usersByID    map[string]*User
+	usersByName  map[string]*User
+	sessions     map[string]*Session
 }
 
 // NewMemoryStore membuat MemoryStore kosong.
@@ -92,6 +140,9 @@ func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
 		reservations: make(map[string]*Reservation),
 		claims:       make(map[string]*Claim),
+		usersByID:    make(map[string]*User),
+		usersByName:  make(map[string]*User),
+		sessions:     make(map[string]*Session),
 	}
 }
 
@@ -191,6 +242,139 @@ func (s *MemoryStore) ListClaims() ([]*Claim, error) {
 // Close tidak melakukan apa-apa untuk MemoryStore.
 func (s *MemoryStore) Close() error { return nil }
 
+// ---------- User system (MemoryStore) ----------
+
+func copyUser(u *User) *User {
+	if u == nil {
+		return nil
+	}
+	c := *u
+	return &c
+}
+
+func copySession(s *Session) *Session {
+	if s == nil {
+		return nil
+	}
+	c := *s
+	return &c
+}
+
+// ErrUserExists berarti username sudah dipakai.
+var ErrUserExists = errors.New("username sudah ada")
+
+func (s *MemoryStore) CreateUser(u *User) error {
+	if u == nil || u.ID == "" || u.Username == "" {
+		return errors.New("user tidak lengkap")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.usersByName[u.Username]; exists {
+		return ErrUserExists
+	}
+	if _, exists := s.usersByID[u.ID]; exists {
+		return ErrUserExists
+	}
+	s.usersByID[u.ID] = copyUser(u)
+	s.usersByName[u.Username] = copyUser(u)
+	return nil
+}
+
+func (s *MemoryStore) GetUserByUsername(username string) (*User, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return copyUser(s.usersByName[username]), nil
+}
+
+func (s *MemoryStore) GetUserByID(id string) (*User, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return copyUser(s.usersByID[id]), nil
+}
+
+func (s *MemoryStore) ListUsers() ([]*User, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*User, 0, len(s.usersByID))
+	for _, u := range s.usersByID {
+		out = append(out, copyUser(u))
+	}
+	return out, nil
+}
+
+func (s *MemoryStore) UpdateUser(u *User) error {
+	if u == nil || u.ID == "" {
+		return errors.New("user tidak lengkap")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.usersByID[u.ID]; !exists {
+		return errors.New("user tidak ditemukan")
+	}
+	s.usersByID[u.ID] = copyUser(u)
+	s.usersByName[u.Username] = copyUser(u)
+	return nil
+}
+
+func (s *MemoryStore) CountEnabledAdmins() (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var n int64
+	for _, u := range s.usersByID {
+		if u.Role == "admin" && !u.Disabled {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (s *MemoryStore) CreateSession(sess *Session) error {
+	if sess == nil || sess.ID == "" || sess.UserID == "" {
+		return errors.New("sesi tidak lengkap")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessions[sess.ID] = copySession(sess)
+	return nil
+}
+
+func (s *MemoryStore) GetSessionByID(id string) (*Session, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return copySession(s.sessions[id]), nil
+}
+
+func (s *MemoryStore) UpdateSession(sess *Session) error {
+	if sess == nil || sess.ID == "" {
+		return errors.New("sesi tidak lengkap")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.sessions[sess.ID]; !exists {
+		return errors.New("sesi tidak ditemukan")
+	}
+	s.sessions[sess.ID] = copySession(sess)
+	return nil
+}
+
+func (s *MemoryStore) DeleteSession(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.sessions, id)
+	return nil
+}
+
+func (s *MemoryStore) DeleteSessionsByUser(userID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, sess := range s.sessions {
+		if sess.UserID == userID {
+			delete(s.sessions, id)
+		}
+	}
+	return nil
+}
+
 // ---------- PostgresStore ----------
 
 // PostgresStore adalah store GORM + Postgres. Buka dengan
@@ -201,14 +385,15 @@ type PostgresStore struct {
 }
 
 // OpenPostgres membuka koneksi Postgres dari DSN (DATABASE_URL) dan
-// menjalankan AutoMigrate untuk reservations dan claims.
+// menjalankan AutoMigrate untuk reservations, claims, users, dan
+// sessions.
 // BELUM teruji live di sandbox (tidak ada server Postgres di sini).
 func OpenPostgres(dsn string) (*PostgresStore, error) {
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
 	if err != nil {
 		return nil, err
 	}
-	if err := db.AutoMigrate(&Reservation{}, &Claim{}); err != nil {
+	if err := db.AutoMigrate(&Reservation{}, &Claim{}, &User{}, &Session{}); err != nil {
 		return nil, err
 	}
 	return &PostgresStore{db: db}, nil
@@ -306,4 +491,101 @@ func (s *PostgresStore) Close() error {
 		return err
 	}
 	return sqlDB.Close()
+}
+
+// ---------- User system (PostgresStore) ----------
+
+func (s *PostgresStore) CreateUser(u *User) error {
+	if u == nil || u.ID == "" || u.Username == "" {
+		return errors.New("user tidak lengkap")
+	}
+	if err := s.db.Create(u).Error; err != nil {
+		// Username unik di DB: pelanggaran unique -> username sudah ada.
+		if strings.Contains(err.Error(), "duplicate key") {
+			return ErrUserExists
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *PostgresStore) GetUserByUsername(username string) (*User, error) {
+	var u User
+	err := s.db.First(&u, "username = ?", username).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (s *PostgresStore) GetUserByID(id string) (*User, error) {
+	var u User
+	err := s.db.First(&u, "id = ?", id).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (s *PostgresStore) ListUsers() ([]*User, error) {
+	var rows []*User
+	if err := s.db.Order("created_at").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+func (s *PostgresStore) UpdateUser(u *User) error {
+	if u == nil || u.ID == "" {
+		return errors.New("user tidak lengkap")
+	}
+	return s.db.Save(u).Error
+}
+
+func (s *PostgresStore) CountEnabledAdmins() (int64, error) {
+	var n int64
+	if err := s.db.Model(&User{}).Where("role = ? AND disabled = ?", "admin", false).Count(&n).Error; err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func (s *PostgresStore) CreateSession(sess *Session) error {
+	if sess == nil || sess.ID == "" || sess.UserID == "" {
+		return errors.New("sesi tidak lengkap")
+	}
+	return s.db.Create(sess).Error
+}
+
+func (s *PostgresStore) GetSessionByID(id string) (*Session, error) {
+	var sess Session
+	err := s.db.First(&sess, "id = ?", id).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &sess, nil
+}
+
+func (s *PostgresStore) UpdateSession(sess *Session) error {
+	if sess == nil || sess.ID == "" {
+		return errors.New("sesi tidak lengkap")
+	}
+	return s.db.Save(sess).Error
+}
+
+func (s *PostgresStore) DeleteSession(id string) error {
+	return s.db.Delete(&Session{}, "id = ?", id).Error
+}
+
+func (s *PostgresStore) DeleteSessionsByUser(userID string) error {
+	return s.db.Delete(&Session{}, "user_id = ?", userID).Error
 }

@@ -36,17 +36,28 @@
 //   - GET /ui/config  : HANYA nilai aman. Sengaja tidak ada: token
 //     internal, token sesi, nomor HP, OTP, merchant ID, QRIS payload,
 //     isi .env, atau path file sesi.
-//   - POST /ui/reserve : untuk UJI di localhost saja. Memanggil
+//   - POST /ui/reserve : untuk UJI di localhost saja, wajib sesi
+//     admin + step-up (kecuali dari origin dashboard). Memanggil
 //     reserveTotal() langsung di server, supaya token internal
 //     /mdr/reserve TIDAK PERNAH keluar ke browser. Reservasi saja,
 //     bukan kredit dan bukan order nyata.
 //   - POST /mdr/reserve : jembatan POC, di balik token internal
 //     POLLER_INTERNAL_TOKEN. Token kosong -> 500
 //     konfigurasi-tidak-valid; token salah -> 401 unauthorized.
-//   - POST /notify-order : push order baru dari backend (2026-10-29).
-//     Mencatat order + membangunkan wire loop internal (fallback:
-//     satu siklus wire lewat subprocess bila loop internal mati).
-//     GET /notified-orders : daftar order yang masuk lewat push.
+//   - POST /notify-order : push order baru dari backend (2026-10-29),
+//     wajib token push NOTIFY_PUSH_TOKEN (server-ke-server, bukan
+//     sesi user). Mencatat order + membangunkan wire loop internal
+//     (fallback: satu siklus wire lewat subprocess bila loop internal mati).
+//     GET /notified-orders : daftar order yang masuk lewat push
+//     (wajib sesi login).
+//   - POST /auth/login, POST /auth/logout, GET /auth/me,
+//     POST /auth/confirm, GET /login, GET /auth/users,
+//     POST /auth/users, POST /auth/users/:id/disable : user system
+//     (lihat internal/auth + internal/server/auth_handlers.go).
+//     Tanpa sesi valid -> 401 unauthorized; viewer di route admin
+//     -> 403 forbidden; action dari origin lain tanpa token step-up
+//     -> 401 konfirmasi password diperlukan.
+//     Terbuka tanpa login: GET /health dan GET /mutations saja.
 //
 // Yang SENGAJA tidak ada: endpoint POST/PUT/DELETE lain, endpoint
 // kredit saldo, endpoint ubah status, akses database backend,
@@ -77,6 +88,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 
+	"gopay-merchant-go/internal/auth"
 	"gopay-merchant-go/internal/config"
 	"gopay-merchant-go/internal/gobiz"
 	"gopay-merchant-go/internal/match"
@@ -112,6 +124,7 @@ type NotifiedOrder struct {
 type Server struct {
 	cfg     config.ServerConfig
 	app     *fiber.App
+	auth    *auth.Service
 	mu      sync.Mutex
 	claimed map[string]bool
 	audit   []types.AuditLogEntry
@@ -119,6 +132,8 @@ type Server struct {
 	// notified: order yang masuk lewat push, kunci = order_id.
 	// Idempotent: push ulang order yang sama menimpa entri lama.
 	notified map[string]NotifiedOrder
+	// orderStatuses: state status order per order_id untuk GET /status.
+	orderStatuses map[string]OrderStatusRecord
 	// wireRunning: guard supaya notify tidak memicu dua siklus
 	// wire bersamaan lewat subprocess (jalur fallback). Loop wire
 	// internal (proses yang sama) tidak memakai guard ini.
@@ -142,7 +157,18 @@ func (s *Server) SetWireWake(ch chan struct{}) {
 // OpenStore). Server tidak menutup store sendiri; pemanggil yang
 // menutupnya (lihat NewServerFromConfig).
 func NewServer(cfg config.ServerConfig, st store.Store) *Server {
-	s := &Server{cfg: cfg, claimed: make(map[string]bool), store: st, notified: make(map[string]NotifiedOrder)}
+	s := &Server{
+		cfg:           cfg,
+		claimed:       make(map[string]bool),
+		store:         st,
+		notified:      make(map[string]NotifiedOrder),
+		orderStatuses: make(map[string]OrderStatusRecord),
+	}
+	s.auth = auth.NewService(st, auth.Config{
+		SessionTTL:   cfg.SessionTTL,
+		CookieSecure: cfg.SessionCookieSecure,
+		AppURL:       cfg.AppURL,
+	})
 	if st != nil {
 		if ids, err := st.ListClaimed(); err == nil {
 			for _, id := range ids {
@@ -151,20 +177,38 @@ func NewServer(cfg config.ServerConfig, st store.Store) *Server {
 		}
 	}
 	app := fiber.New(fiber.Config{AppName: ServiceName})
+	// Publik (tanpa login): health + riwayat uang masuk + login/logout
+	// + halaman login + token mesin/push (lihat kontrak §3 handoff BA).
 	app.Get("/health", s.handleHealth)
-	app.Get("/proposals", s.handleProposals)
-	app.Get("/audit", s.handleAudit)
 	app.Get("/mutations", s.handleMutations)
-	app.Get("/", s.handleUI)
-	app.Get("/ui/config", s.handleUIConfig)
-	app.Post("/ui/reserve", s.handleReserve(false))
+	app.Post("/auth/login", s.handleLogin)
+	app.Post("/auth/logout", s.handleLogout)
+	app.Get("/login", s.handleLoginPage)
 	app.Post("/mdr/reserve", s.handleReserve(true))
+	app.Post("/inquiry", s.handleInquiry)
+	app.Get("/status", s.handleStatus)
 	app.Post("/notify-order", s.handleNotifyOrder)
-	app.Get("/notified-orders", s.handleNotifiedOrders)
+	// Wajib sesi login (admin + viewer).
+	requireAuth := s.auth.RequireAuth
+	app.Get("/auth/me", requireAuth, s.handleMe)
+	app.Post("/auth/confirm", requireAuth, s.handleConfirm)
+	app.Post("/auth/password", requireAuth, s.handleChangePassword)
+	app.Get("/", requireAuth, s.handleUI)
+	app.Get("/proposals", requireAuth, s.handleProposals)
+	app.Get("/audit", requireAuth, s.handleAudit)
+	app.Get("/ui/config", requireAuth, s.handleUIConfig)
+	app.Get("/notified-orders", requireAuth, s.handleNotifiedOrders)
+	// Admin saja; action wajib step-up kecuali dari origin dashboard.
+	requireAdmin := s.auth.RequireRole("admin")
+	requireStepUp := s.auth.RequireStepUp
+	app.Post("/auth/users", requireAuth, requireAdmin, requireStepUp, s.handleCreateUser)
+	app.Get("/auth/users", requireAuth, requireAdmin, s.handleListUsers)
+	app.Post("/auth/users/:id/disable", requireAuth, requireAdmin, requireStepUp, s.handleDisableUser)
+	app.Post("/ui/reserve", requireAuth, requireAdmin, requireStepUp, s.handleReserve(false))
 	app.Use(func(c fiber.Ctx) error {
 		return c.Status(404).JSON(fiber.Map{
 			"error": "not-found",
-			"note":  "Endpoint yang tersedia: GET / (UI), GET /health, GET /proposals, GET /audit, GET /mutations, GET /ui/config, GET /notified-orders, POST /ui/reserve, POST /mdr/reserve, POST /notify-order.",
+			"note":  "Endpoint yang tersedia: GET / (UI, wajib login), GET /login, GET /health, GET /proposals (wajib login), GET /audit (wajib login), GET /mutations, GET /ui/config (wajib login), GET /notified-orders (wajib login), POST /ui/reserve (admin + step-up), POST /mdr/reserve (token mesin), POST /inquiry (token mesin), GET /status (token mesin / sesi login), POST /notify-order (token push), POST /auth/login, POST /auth/logout, GET /auth/me (wajib login), POST /auth/confirm (wajib login), POST /auth/password (wajib login), GET /auth/users (admin), POST /auth/users (admin + step-up), POST /auth/users/:id/disable (admin + step-up).",
 		})
 	})
 	s.app = app
@@ -188,6 +232,10 @@ func OpenStore(cfg config.ServerConfig) (store.Store, error) {
 // NewServerFromConfig membuat server sekaligus membuka store-nya.
 // Mengembalikan server, fungsi penutup store, dan error.
 func NewServerFromConfig(cfg config.ServerConfig) (*Server, func() error, error) {
+	// ASUMSI (P5, belum dikunci lead): override path GoBiz di luar allowlist -> tolak start (fail-closed).
+	if err := cfg.Gobiz.ValidateAllowlist(); err != nil {
+		return nil, nil, err
+	}
 	st, err := OpenStore(cfg)
 	if err != nil {
 		return nil, nil, err
@@ -257,6 +305,7 @@ func (s *Server) runFileCycle() cycleOutcome {
 	s.claimed = result.Claimed
 	s.mu.Unlock()
 	s.persistClaims(result.Proposals)
+	s.recordProposals(result.Proposals, result.Decisions)
 	s.pushAudit(result.Decisions)
 	return cycleOutcome{hadError: false, payload: fiber.Map{
 		"source": "mock", "proposals": result.Proposals,
@@ -364,6 +413,7 @@ func (s *Server) runGobizCycle(ctx context.Context) cycleOutcome {
 	s.claimed = result2.Claimed
 	s.mu.Unlock()
 	s.persistClaims(result2.Proposals)
+	s.recordProposals(result2.Proposals, result2.Decisions)
 	s.pushAudit(result2.Decisions)
 	return cycleOutcome{hadError: false, payload: fiber.Map{
 		"source": "gobiz", "proposals": result2.Proposals,
@@ -681,12 +731,15 @@ func (s *Server) handleReserve(requireToken bool) fiber.Handler {
 // internal backend, sama seperti loop. Bila binary tidak ada
 // atau wire sedang berjalan, respons tetap 200 dengan
 // triggered=false dan loop wire (tiap 3 detik) tetap cadangan.
-// Endpoint ini ALAT TES LOKAL (tanpa auth, seperti /ui/reserve):
-// jangan expose port server ke jaringan bersama tanpa auth /
-// jaringan privat.
+//
+// AUTH (kontrak §3.4 handoff BA): endpoint ini WAJIB header
+// Authorization: Bearer <NOTIFY_PUSH_TOKEN> (server-ke-server, bukan
+// sesi user). Token kosong di server -> 500 konfigurasi-tidak-valid;
+// token salah -> 401 unauthorized. Body/validasi/efek TIDAK berubah.
 //
 // GET /notified-orders mengembalikan daftar order yang masuk lewat
 // push (field aman saja), untuk bukti diagnostik bahwa push sampai.
+// Endpoint ini wajib sesi login (admin + viewer).
 
 // notifyBody adalah payload push dari backend. Semua angka integer
 // rupiah; total WAJIB = price + mdr + fee (bila tidak sama,
@@ -753,6 +806,20 @@ func (s *Server) triggerWireOnce() bool {
 }
 
 func (s *Server) handleNotifyOrder(c fiber.Ctx) error {
+	// Token push server-ke-server (BUKAN sesi user). Pola yang sama
+	// dengan POLLER_INTERNAL_TOKEN di /mdr/reserve.
+	pushToken := s.cfg.NotifyPushToken
+	if pushToken == "" {
+		return c.Status(500).JSON(fiber.Map{
+			"error":  "konfigurasi-tidak-valid",
+			"detail": "NOTIFY_PUSH_TOKEN belum di-set; endpoint notify-order tidak aktif.",
+		})
+	}
+	if c.Get("Authorization") != "Bearer "+pushToken {
+		return c.Status(401).JSON(fiber.Map{
+			"error": "unauthorized", "detail": "Token push tidak valid.",
+		})
+	}
 	var body notifyBody
 	if err := c.Bind().JSON(&body); err != nil {
 		return c.Status(400).JSON(fiber.Map{
@@ -771,17 +838,19 @@ func (s *Server) handleNotifyOrder(c fiber.Ctx) error {
 			"detail": "total harus = price + mdr + fee.",
 		})
 	}
-	s.mu.Lock()
-	if s.notified == nil {
-		s.notified = make(map[string]NotifiedOrder)
-	}
-	s.notified[body.OrderID] = NotifiedOrder{
+	notifiedOrder := NotifiedOrder{
 		OrderID: body.OrderID, Total: body.Total, Price: body.Price,
 		Mdr: body.Mdr, Fee: body.Fee, CreditAmount: body.CreditAmount,
 		ExpiresAt: body.ExpiresAt, CreatedAt: body.CreatedAt,
 		ReceivedAt: time.Now().UTC().Format(time.RFC3339),
 	}
+	s.mu.Lock()
+	if s.notified == nil {
+		s.notified = make(map[string]NotifiedOrder)
+	}
+	s.notified[body.OrderID] = notifiedOrder
 	s.mu.Unlock()
+	s.recordNotifiedPending(notifiedOrder)
 	triggered := s.triggerWire()
 	return c.JSON(fiber.Map{
 		"ok": true, "order_id": body.OrderID, "triggered": triggered,

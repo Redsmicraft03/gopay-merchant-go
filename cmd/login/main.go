@@ -22,6 +22,9 @@
 //     (default .gobiz-session.json di folder proyek). File sesi
 //     HANYA berisi accessToken, refreshToken, expiresAt, dan bila
 //     ada merchantId/outletName — TIDAK ada nomor HP / OTP.
+//     Isi file TERENKRIPSI AES-256-GCM (kunci dari env
+//     GOBIZ_SESSION_KEY); tanpa kunci yang benar, sesi tidak bisa
+//     dipakai — wajib login ulang OTP.
 //
 // PENTING:
 //   - Auth ini MENIRU dashboard web GoBiz, BUKAN API partner resmi.
@@ -30,7 +33,9 @@
 //   - Script ini TIDAK melakukan transfer, TIDAK mengubah saldo/status,
 //     TIDAK mengakses database backend, TIDAK auto-credit.
 //   - File sesi TIDAK BOLEH di-commit atau dikirim ke siapa pun;
-//     token di dalamnya plaintext.
+//     token di dalamnya TERENKRIPSI (AES-256-GCM, kunci dari env
+//     GOBIZ_SESSION_KEY — wajib diisi sebelum login, bila tidak
+//     penyimpanan sesi gagal jelas).
 package main
 
 import (
@@ -59,6 +64,15 @@ func main() {
 	// .env di folder kerja dibaca bila ada; env manual tetap menang.
 	_ = godotenv.Load()
 	cfg := gobiz.ConfigFromEnv()
+	// ASUMSI (P5, belum dikunci lead): tolak start bila path GoBiz di luar allowlist.
+	if err := cfg.ValidateAllowlist(); err != nil {
+		fmt.Fprintf(os.Stderr, "login: %s\n", err.Error())
+		os.Exit(1)
+	}
+	if key, err := gobiz.SessionKeyFromEnv(); err != nil || len(key) != 32 {
+		fmt.Fprintln(os.Stderr, "GOBIZ_SESSION_KEY belum di-set atau tidak valid (harus base64 dari 32 byte acak). Isi di .env dulu sebelum login OTP.")
+		os.Exit(1)
+	}
 	ctx := context.Background()
 	reader := bufio.NewReader(os.Stdin)
 

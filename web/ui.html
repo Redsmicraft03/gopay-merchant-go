@@ -28,11 +28,20 @@
   pre { background: #f4f4f2; border: 1px solid #ddd; border-radius: 6px; padding: 12px; overflow-x: auto; font-size: 13px; white-space: pre-wrap; }
   .error { color: #9a1b1b; font-size: 14px; }
   .ok { color: #14532d; font-size: 14px; }
+  .sessionbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
+  .sessionbar p { flex: 1; margin: 0; font-size: 13px; color: #ccc; }
+  .sessionbar button { width: auto; margin-top: 0; }
+  .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.5); display: flex; align-items: center; justify-content: center; padding: 16px; }
+  .modal { background: #fff; border-radius: 8px; padding: 16px; width: 100%; max-width: 420px; }
+  .modal h2 { margin: 0 0 8px; font-size: 17px; }
+  .modal p.note { color: #555; font-size: 13px; }
+  [hidden] { display: none !important; }
   @media (max-width: 600px) {
     main { padding: 12px; }
     header h1 { font-size: 18px; }
     .grid { grid-template-columns: 1fr; }
     button { width: 100%; margin-top: 8px; }
+    .sessionbar button { width: 100%; }
   }
 </style>
 </head>
@@ -40,6 +49,10 @@
 <header>
   <h1>Poller GoBiz — Dashboard</h1>
   <p>Service terpisah, hanya mengusulkan kecocokan. Tidak mengubah saldo atau status order. Tidak ada auto-credit.</p>
+  <div class="sessionbar" id="session-bar" hidden>
+    <p id="session-info"></p>
+    <button id="btn-logout" type="button">Keluar</button>
+  </div>
 </header>
 <main>
   <section class="card" id="status-card">
@@ -109,12 +122,26 @@
       <input id="order-id" name="order_id" type="text" value="ORDER-UI-DUMMY-001" required>
       <label for="price">Harga paket (rupiah, integer)</label>
       <input id="price" name="price" type="number" min="1" step="1" value="100000" required>
-      <button type="submit">Hitung dan reserve total</button>
+      <button id="btn-reserve" type="submit">Hitung dan reserve total</button>
+      <p id="mdr-viewer-note" class="note" hidden>Anda login sebagai viewer — aksi reserve hanya bisa dilakukan admin.</p>
     </form>
     <p id="mdr-msg"></p>
     <pre id="mdr-pre" hidden></pre>
   </section>
 </main>
+<div class="modal-backdrop" id="stepup-modal" hidden>
+  <div class="modal" role="dialog" aria-labelledby="stepup-title">
+    <h2 id="stepup-title">Konfirmasi password</h2>
+    <p class="note">Aksi ini perlu konfirmasi password lagi sebelum dijalankan.</p>
+    <form id="stepup-form">
+      <label for="stepup-password">Password</label>
+      <input id="stepup-password" type="password" autocomplete="current-password" required>
+      <p><button id="btn-stepup" type="submit">Konfirmasi</button>
+      <button id="btn-stepup-cancel" type="button" class="secondary">Batal</button></p>
+    </form>
+    <p id="stepup-msg" class="error" role="alert"></p>
+  </div>
+</div>
 <script>
   function esc(value) {
     return String(value === null || value === undefined ? "-" : value)
@@ -123,9 +150,58 @@
   function rows(tbodyId, rowsHtml, emptyText) {
     document.getElementById(tbodyId).innerHTML = rowsHtml || '<tr><td colspan="5">' + emptyText + "</td></tr>";
   }
+  // Sesi login + token step-up. Token step-up hanya di memori halaman
+  // (bukan localStorage/sessionStorage/cookie).
+  var currentUser = null;
+  var stepUpToken = null;
+  function goLogin() {
+    window.location.href = "/login";
+  }
+  // Cek sesi saat load: 401 -> kembali ke /login. 200 -> simpan role,
+  // tampilkan username + role, sembunyikan tombol aksi untuk viewer.
+  async function checkSession() {
+    try {
+      const res = await fetch("/auth/me", { credentials: "same-origin" });
+      if (res.status === 401) { goLogin(); return false; }
+      if (!res.ok) { return true; }
+      const data = await res.json();
+      currentUser = data.user || null;
+      if (!currentUser) { return true; }
+      document.getElementById("session-info").textContent =
+        "Login sebagai " + currentUser.username + " (" + currentUser.role + ")";
+      document.getElementById("session-bar").hidden = false;
+      if (currentUser.role !== "admin") {
+        document.getElementById("btn-reserve").hidden = true;
+        document.getElementById("mdr-viewer-note").hidden = false;
+      }
+      return true;
+    } catch (e) {
+      return true;
+    }
+  }
+  async function logout() {
+    try {
+      await fetch("/auth/logout", { method: "POST", credentials: "same-origin" });
+    } catch (e) {
+      // Tetap kembali ke halaman login walau logout gagal di jaringan.
+    }
+    goLogin();
+  }
+  function openStepUp() {
+    document.getElementById("stepup-msg").textContent = "";
+    document.getElementById("stepup-password").value = "";
+    document.getElementById("stepup-modal").hidden = false;
+    document.getElementById("stepup-password").focus();
+  }
+  function closeStepUp() {
+    document.getElementById("stepup-modal").hidden = true;
+    document.getElementById("stepup-password").value = "";
+    document.getElementById("stepup-msg").textContent = "";
+  }
   async function loadHealth() {
     try {
-      const res = await fetch("/health");
+      const res = await fetch("/health", { credentials: "same-origin" });
+      if (res.status === 401) { goLogin(); return; }
       const data = await res.json();
       document.getElementById("st-status").textContent = data.status || "-";
       document.getElementById("st-claimed").textContent = data.claimed_count ?? "-";
@@ -137,7 +213,12 @@
   }
   async function loadConfig() {
     try {
-      const res = await fetch("/ui/config");
+      const res = await fetch("/ui/config", { credentials: "same-origin" });
+      if (res.status === 401) { goLogin(); return; }
+      if (res.status === 403) {
+        document.getElementById("config-pre").textContent = "Anda tidak punya akses untuk melihat konfigurasi.";
+        return;
+      }
       const data = await res.json();
       document.getElementById("config-pre").textContent = JSON.stringify(data, null, 2);
     } catch (e) {
@@ -148,7 +229,13 @@
     const msg = document.getElementById("proposals-msg");
     msg.textContent = "Menjalankan satu siklus…";
     try {
-      const res = await fetch("/proposals");
+      const res = await fetch("/proposals", { credentials: "same-origin" });
+      if (res.status === 401) { goLogin(); return; }
+      if (res.status === 403) {
+        msg.textContent = "Anda tidak punya akses untuk bagian ini. Peran viewer hanya bisa membaca dashboard.";
+        msg.className = "error";
+        return;
+      }
       const data = await res.json();
       if (data.error) {
         // Hanya kode error yang ditampilkan, bukan detail mentah
@@ -172,7 +259,12 @@
   }
   async function loadAudit() {
     try {
-      const res = await fetch("/audit");
+      const res = await fetch("/audit", { credentials: "same-origin" });
+      if (res.status === 401) { goLogin(); return; }
+      if (res.status === 403) {
+        rows("audit-body", "", "Anda tidak punya akses untuk melihat audit.");
+        return;
+      }
       const data = await res.json();
       rows("audit-body", (data.audit_log || []).map(function (d) {
         return "<tr><td>" + esc(d.logged_at) + "</td><td>" + esc(d.order_id) + "</td><td>" + esc(d.transaction_id) + "</td><td>" + esc(d.decision) + "</td><td>" + esc(d.reason) + "</td></tr>";
@@ -192,7 +284,8 @@
       if (start) { params.set("start_time", new Date(start).toISOString()); }
       if (end) { params.set("end_time", new Date(end).toISOString()); }
       const query = params.toString();
-      const res = await fetch("/mutations" + (query ? "?" + query : ""));
+      const res = await fetch("/mutations" + (query ? "?" + query : ""), { credentials: "same-origin" });
+      if (res.status === 401) { goLogin(); return; }
       const data = await res.json();
       if (!res.ok || data.error) {
         msg.textContent = "Gagal: " + (data.error || "sumber-error") + (data.gobiz_code ? " (" + data.gobiz_code + ")" : "") + (data.gobiz_http_status ? " [HTTP " + data.gobiz_http_status + "]" : "");
@@ -218,22 +311,93 @@
   document.getElementById("btn-health").addEventListener("click", loadHealth);
   document.getElementById("btn-proposals").addEventListener("click", loadProposals);
   document.getElementById("btn-audit").addEventListener("click", loadAudit);
-  document.getElementById("mdr-form").addEventListener("submit", async function (event) {
+  document.getElementById("btn-logout").addEventListener("click", logout);
+  document.getElementById("btn-stepup-cancel").addEventListener("click", function () {
+    closeStepUp();
+    const msg = document.getElementById("mdr-msg");
+    msg.textContent = "Aksi dibatalkan.";
+    msg.className = "";
+  });
+  // Konfirmasi password (step-up): sukses -> simpan token di memori
+  // halaman saja, lalu ulangi reserve. Gagal 401 -> pesan generik,
+  // modal tetap terbuka untuk coba lagi.
+  document.getElementById("stepup-form").addEventListener("submit", async function (event) {
     event.preventDefault();
+    const msg = document.getElementById("stepup-msg");
+    const btn = document.getElementById("btn-stepup");
+    const password = document.getElementById("stepup-password").value;
+    if (!password) {
+      msg.textContent = "Password wajib diisi.";
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = "Memeriksa…";
+    msg.textContent = "";
+    try {
+      const res = await fetch("/auth/confirm", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: password }),
+      });
+      const data = await res.json().catch(function () { return {}; });
+      if (res.ok && data.step_up_token) {
+        stepUpToken = data.step_up_token;
+        closeStepUp();
+        submitReserve();
+        return;
+      }
+      if (res.status === 401) {
+        msg.textContent = "Username atau password salah.";
+      } else if (res.status === 429) {
+        msg.textContent = data.error || "Terlalu banyak percobaan, coba lagi nanti.";
+      } else {
+        msg.textContent = "Konfirmasi gagal. Coba lagi.";
+      }
+    } catch (e) {
+      msg.textContent = "Tidak bisa menghubungi server. Periksa koneksi lalu coba lagi.";
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Konfirmasi";
+    }
+  });
+  async function submitReserve() {
     const msg = document.getElementById("mdr-msg");
     const pre = document.getElementById("mdr-pre");
+    const btn = document.getElementById("btn-reserve");
+    if (currentUser && currentUser.role !== "admin") {
+      msg.textContent = "Anda tidak punya akses untuk aksi ini. Peran viewer hanya bisa membaca dashboard.";
+      msg.className = "error";
+      return;
+    }
     msg.textContent = "Menghitung…";
+    msg.className = "";
     pre.hidden = true;
+    btn.disabled = true;
     try {
+      const headers = { "content-type": "application/json" };
+      if (stepUpToken) { headers["X-Step-Up-Token"] = stepUpToken; }
       const res = await fetch("/ui/reserve", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        credentials: "same-origin",
+        headers: headers,
         body: JSON.stringify({
           order_id: document.getElementById("order-id").value,
           price: Number(document.getElementById("price").value),
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(function () { return {}; });
+      if (res.status === 401 && data.error === "konfirmasi password diperlukan") {
+        stepUpToken = null;
+        openStepUp();
+        return;
+      }
+      if (res.status === 401) { goLogin(); return; }
+      if (res.status === 403) {
+        msg.textContent = "Anda tidak punya akses untuk aksi ini. Peran viewer hanya bisa membaca dashboard.";
+        msg.className = "error";
+        return;
+      }
       if (!res.ok) {
         msg.textContent = "Gagal: " + (data.error || "input-tidak-valid");
         msg.className = "error";
@@ -246,11 +410,20 @@
     } catch (e) {
       msg.textContent = "Gagal menghitung reservasi.";
       msg.className = "error";
+    } finally {
+      btn.disabled = false;
     }
+  }
+  document.getElementById("mdr-form").addEventListener("submit", function (event) {
+    event.preventDefault();
+    submitReserve();
   });
-  loadHealth();
-  loadConfig();
-  loadAudit();
+  checkSession().then(function (ok) {
+    if (!ok) { return; }
+    loadHealth();
+    loadConfig();
+    loadAudit();
+  });
 </script>
 </body>
 </html>

@@ -21,3 +21,8 @@ wire-decisions.log
 # Sistem / editor
 .DS_Store
 Thumbs.db
+
+# Dokumen kontrak internal — disimpan lokal, tidak ikut di repo
+PRD.md
+PRD-kontrak-payload.md
+docs/desain-user-system.md

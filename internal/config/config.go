@@ -15,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopay-merchant-go/internal/gobiz"
 	"gopay-merchant-go/internal/mock"
@@ -32,6 +33,21 @@ type ServerConfig struct {
 	MDRDurationMs       int64
 	DatabaseURL         string
 	UIPath              string
+	// --- User system (desain §2–§11, handoff BA §3–§4) ---
+	// SessionTTL: masa sesi login. Default 12 jam (ASUMSI Q2, belum
+	// dikunci lead: sliding, maks 7 hari — maks diatur auth.Service).
+	SessionTTL time.Duration
+	// SessionCookieSecure: cookie sesi Secure. Default false (HTTP
+	// localhost); WAJIB true di production HTTPS.
+	SessionCookieSecure bool
+	// AppURL: origin dashboard sendiri (untuk pengecualian step-up).
+	// Default http://127.0.0.1:3101 (ASUMSI Q11: nilai production
+	// belum dikunci lead).
+	AppURL string
+	// NotifyPushToken: token server-ke-server untuk POST /notify-order.
+	// Kosong -> endpoint mati 500 (pola yang sama dengan
+	// POLLER_INTERNAL_TOKEN).
+	NotifyPushToken string
 }
 
 func envOr(key, def string) string {
@@ -53,6 +69,20 @@ func envInt(key string, def int64) int64 {
 	return n
 }
 
+// envDuration membaca durasi Go ("12h", "30m"). Kosong / tidak valid
+// -> default.
+func envDuration(key string, def time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return def
+	}
+	return d
+}
+
 // LoadServerConfig membaca konfigurasi server dari env.
 func LoadServerConfig() ServerConfig {
 	return ServerConfig{
@@ -66,6 +96,11 @@ func LoadServerConfig() ServerConfig {
 		MDRDurationMs:       envInt("POLLER_MDR_DURATION_MS", 900_000),
 		DatabaseURL:         os.Getenv("DATABASE_URL"),
 		UIPath:              envOr("UI_PATH", "web/ui.html"),
+		// ASUMSI (Q2, belum dikunci lead): sesi 12 jam.
+		SessionTTL:          envDuration("SESSION_TTL", 12*time.Hour),
+		SessionCookieSecure: strings.TrimSpace(os.Getenv("SESSION_COOKIE_SECURE")) == "true",
+		AppURL:              envOr("APP_URL", "http://127.0.0.1:3101"),
+		NotifyPushToken:     os.Getenv("NOTIFY_PUSH_TOKEN"),
 	}
 }
 

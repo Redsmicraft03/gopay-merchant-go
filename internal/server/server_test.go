@@ -29,10 +29,14 @@ func testConfig(t *testing.T, dataDir string) config.ServerConfig {
 			TransactionsPath: "/merchant-analytics/v2/merchants/transactions",
 			OtpPath:          "/goid/login/request", VerifyPath: "/goid/token",
 			RefreshPath: "/goid/token", MerchantConfigPath: "/goresto/v5/public/users/config",
+			// Kunci enkripsi sesi GoBiz untuk tes (file sesi plaintext
+			// di tes gobiz dimigrasi otomatis lewat kunci ini).
+			SessionKey: testSessionKeyBytes,
 		},
 		PollerInternalToken: "TOKEN-INTERNAL-TEST",
 		MDRDurationMs:       900000, DatabaseURL: "",
-		UIPath: "../../web/ui.html",
+		UIPath:          "../../web/ui.html",
+		NotifyPushToken: "TOKEN-PUSH-TEST",
 	}
 }
 
@@ -75,7 +79,15 @@ func TestHealthDanUI(t *testing.T) {
 	if status != 200 || !strings.Contains(string(body), `"status":"ok"`) {
 		t.Fatalf("health = %d %s, mau 200 ok", status, body)
 	}
-	status, body = doRequest(t, srv, http.MethodGet, "/", nil, nil)
+	// DIPERBARUI (perubahan perilaku disengaja, kontrak §3.3):
+	// GET / kini wajib login — tanpa cookie 401.
+	status, _ = doRequest(t, srv, http.MethodGet, "/", nil, nil)
+	if status != 401 {
+		t.Fatalf("UI tanpa login = %d, mau 401", status)
+	}
+	seedAdmin(t, srv)
+	cookie := loginCookie(t, srv, "admin", "password123")
+	status, body = doRequest(t, srv, http.MethodGet, "/", nil, map[string]string{"Cookie": cookie})
 	if status != 200 || len(body) < 1000 {
 		t.Fatalf("UI = %d len %d, mau 200 dan isi ui.html", status, len(body))
 	}
@@ -87,7 +99,15 @@ func TestHealthDanUI(t *testing.T) {
 
 func TestUIConfigHanyaFieldAman(t *testing.T) {
 	srv := NewServer(testConfig(t, writeDummyData(t)), store.NewMemoryStore())
-	status, body := doRequest(t, srv, http.MethodGet, "/ui/config", nil, nil)
+	// DIPERBARUI (perubahan perilaku disengaja, kontrak §3.3):
+	// /ui/config kini wajib login — tanpa cookie 401.
+	status, _ := doRequest(t, srv, http.MethodGet, "/ui/config", nil, nil)
+	if status != 401 {
+		t.Fatalf("ui/config tanpa login = %d, mau 401", status)
+	}
+	seedAdmin(t, srv)
+	cookie := loginCookie(t, srv, "admin", "password123")
+	status, body := doRequest(t, srv, http.MethodGet, "/ui/config", nil, map[string]string{"Cookie": cookie})
 	if status != 200 {
 		t.Fatalf("ui/config = %d %s", status, body)
 	}
@@ -107,7 +127,16 @@ func TestUIConfigHanyaFieldAman(t *testing.T) {
 
 func TestProposalsMockDuaLaluNol(t *testing.T) {
 	srv := NewServer(testConfig(t, writeDummyData(t)), store.NewMemoryStore())
-	status, body := doRequest(t, srv, http.MethodGet, "/proposals", nil, nil)
+	// DIPERBARUI (perubahan perilaku disengaja, kontrak §3.3):
+	// /proposals + /audit kini wajib login.
+	status, _ := doRequest(t, srv, http.MethodGet, "/proposals", nil, nil)
+	if status != 401 {
+		t.Fatalf("proposals tanpa login = %d, mau 401", status)
+	}
+	seedAdmin(t, srv)
+	cookie := loginCookie(t, srv, "admin", "password123")
+	authed := map[string]string{"Cookie": cookie}
+	status, body := doRequest(t, srv, http.MethodGet, "/proposals", nil, authed)
 	if status != 200 {
 		t.Fatalf("proposals pertama = %d %s", status, body)
 	}
@@ -119,7 +148,7 @@ func TestProposalsMockDuaLaluNol(t *testing.T) {
 	if len(proposals) != 2 {
 		t.Fatalf("proposals pertama = %d, mau 2 (DUMMY-001 + DUMMY-003; DUMMY-002 kalah klaim)", len(proposals))
 	}
-	status, body = doRequest(t, srv, http.MethodGet, "/proposals", nil, nil)
+	status, body = doRequest(t, srv, http.MethodGet, "/proposals", nil, authed)
 	if status != 200 {
 		t.Fatalf("proposals kedua = %d %s", status, body)
 	}
@@ -129,7 +158,7 @@ func TestProposalsMockDuaLaluNol(t *testing.T) {
 	if len(proposals2) != 0 {
 		t.Fatalf("proposals kedua = %d, mau 0 (klaim sudah maju)", len(proposals2))
 	}
-	status, body = doRequest(t, srv, http.MethodGet, "/audit", nil, nil)
+	status, body = doRequest(t, srv, http.MethodGet, "/audit", nil, authed)
 	if status != 200 || !strings.Contains(string(body), "TX-DUMMY-001") {
 		t.Fatalf("audit = %d %s, mau berisi TX-DUMMY-001", status, body)
 	}
@@ -172,10 +201,18 @@ func TestMDRReserveAuth(t *testing.T) {
 	if parsed2["total"] != total {
 		t.Fatalf("reserve ulang total = %v, mau sama %v", parsed2["total"], total)
 	}
-	// /ui/reserve tanpa token (localhost) juga 200.
+	// DIPERBARUI (perubahan perilaku disengaja, kontrak §3.3):
+	// /ui/reserve kini wajib sesi admin + step-up (kecuali dari
+	// origin dashboard). Tanpa cookie -> 401.
 	status, _ = doRequest(t, srv, http.MethodPost, "/ui/reserve", []byte(`{"order_id":"ORDER-Y","price":1000}`), map[string]string{"Content-Type": "application/json"})
+	if status != 401 {
+		t.Fatalf("ui/reserve tanpa login = %d, mau 401", status)
+	}
+	seedAdmin(t, srv)
+	cookie := loginCookie(t, srv, "admin", "password123")
+	status, _ = doRequest(t, srv, http.MethodPost, "/ui/reserve", []byte(`{"order_id":"ORDER-Y","price":1000}`), map[string]string{"Content-Type": "application/json", "Cookie": cookie, "Origin": "http://127.0.0.1:3101"})
 	if status != 200 {
-		t.Fatalf("ui/reserve = %d, mau 200", status)
+		t.Fatalf("ui/reserve admin dari origin dashboard = %d, mau 200", status)
 	}
 	// Body tidak valid -> 400.
 	status, _ = doRequest(t, srv, http.MethodPost, "/mdr/reserve", []byte(`{"order_id":"","price":0}`), map[string]string{"Content-Type": "application/json", "Authorization": "Bearer TOKEN-INTERNAL-TEST"})
@@ -231,7 +268,12 @@ func TestMutationsRiwayatBacaSaja(t *testing.T) {
 	}
 	// BACA SAJA: /mutations tidak boleh memajukan klaim — /proposals
 	// setelahnya masih mengusulkan 2 (bukan 0).
-	status, body = doRequest(t, srv, http.MethodGet, "/proposals", nil, nil)
+	// DIPERBARUI (perubahan perilaku disengaja, kontrak §3.3):
+	// /proposals + GET / kini wajib login.
+	seedAdmin(t, srv)
+	cookie := loginCookie(t, srv, "admin", "password123")
+	authed := map[string]string{"Cookie": cookie}
+	status, body = doRequest(t, srv, http.MethodGet, "/proposals", nil, authed)
 	if status != 200 {
 		t.Fatalf("proposals setelah mutations = %d %s", status, body)
 	}
@@ -242,7 +284,7 @@ func TestMutationsRiwayatBacaSaja(t *testing.T) {
 		t.Fatalf("proposals setelah mutations = %d, mau 2 (klaim tidak maju)", len(proposals))
 	}
 	// UI memuat kartu riwayat.
-	status, body = doRequest(t, srv, http.MethodGet, "/", nil, nil)
+	status, body = doRequest(t, srv, http.MethodGet, "/", nil, authed)
 	if status != 200 || !strings.Contains(string(body), "Riwayat pembayaran GoBiz") || !strings.Contains(string(body), "mutations-body") {
 		t.Fatalf("UI = %d, mau memuat kartu Riwayat pembayaran GoBiz", status)
 	}
@@ -331,44 +373,56 @@ func TestProposalsSourceTidakValid(t *testing.T) {
 	cfg := testConfig(t, writeDummyData(t))
 	cfg.Source = "aneh"
 	srv := NewServer(cfg, store.NewMemoryStore())
-	status, body := doRequest(t, srv, http.MethodGet, "/proposals", nil, nil)
+	// DIPERBARUI (perubahan perilaku disengaja, kontrak §3.3):
+	// /proposals kini wajib login — login dulu, baru cek 500.
+	seedAdmin(t, srv)
+	cookie := loginCookie(t, srv, "admin", "password123")
+	status, body := doRequest(t, srv, http.MethodGet, "/proposals", nil, map[string]string{"Cookie": cookie})
 	if status != 500 || !strings.Contains(string(body), "konfigurasi-tidak-valid") {
 		t.Fatalf("SOURCE aneh = %d %s, mau 500 konfigurasi-tidak-valid", status, body)
 	}
 }
 
 func TestNotifyOrder(t *testing.T) {
+	// DIPERBARUI (perubahan perilaku disengaja, kontrak §3.4):
+	// /notify-order kini wajib token push NOTIFY_PUSH_TOKEN, dan
+	// /notified-orders kini wajib sesi login.
 	srv := NewServer(testConfig(t, writeDummyData(t)), store.NewMemoryStore())
+	notifyHeaders := map[string]string{"Content-Type": "application/json", "Authorization": "Bearer TOKEN-PUSH-TEST"}
 	// Total tidak sama dengan price+mdr+fee -> 400.
-	status, _ := doRequest(t, srv, http.MethodPost, "/notify-order", []byte(`{"order_id":"ORDER-PUSH-001","total":9999,"price":12000,"mdr":876,"fee":0}`), map[string]string{"Content-Type": "application/json"})
+	status, _ := doRequest(t, srv, http.MethodPost, "/notify-order", []byte(`{"order_id":"ORDER-PUSH-001","total":9999,"price":12000,"mdr":876,"fee":0}`), notifyHeaders)
 	if status != 400 {
 		t.Fatalf("notify total tidak konsisten = %d, mau 400", status)
 	}
 	// Push valid -> 200, ok true, dan tercatat di /notified-orders.
-	status, body := doRequest(t, srv, http.MethodPost, "/notify-order", []byte(`{"order_id":"ORDER-PUSH-001","total":12876,"price":12000,"mdr":876,"fee":0,"credit_amount":10000,"expires_at":"2026-10-29T08:08:50Z","created_at":"2026-10-29T07:08:50Z"}`), map[string]string{"Content-Type": "application/json"})
+	status, body := doRequest(t, srv, http.MethodPost, "/notify-order", []byte(`{"order_id":"ORDER-PUSH-001","total":12876,"price":12000,"mdr":876,"fee":0,"credit_amount":10000,"expires_at":"2026-10-29T08:08:50Z","created_at":"2026-10-29T07:08:50Z"}`), notifyHeaders)
 	if status != 200 || !strings.Contains(string(body), `"ok":true`) {
 		t.Fatalf("notify valid = %d %s, mau 200 ok", status, body)
 	}
-	status, body = doRequest(t, srv, http.MethodGet, "/notified-orders", nil, nil)
+	seedAdmin(t, srv)
+	cookie := loginCookie(t, srv, "admin", "password123")
+	status, body = doRequest(t, srv, http.MethodGet, "/notified-orders", nil, map[string]string{"Cookie": cookie})
 	if status != 200 || !strings.Contains(string(body), "ORDER-PUSH-001") {
 		t.Fatalf("notified-orders = %d %s, mau memuat ORDER-PUSH-001", status, body)
 	}
 	// Push ulang order yang sama (idempotent) -> tetap 200, tetap 1 entri.
-	status, _ = doRequest(t, srv, http.MethodPost, "/notify-order", []byte(`{"order_id":"ORDER-PUSH-001","total":12876,"price":12000,"mdr":876,"fee":0}`), map[string]string{"Content-Type": "application/json"})
+	status, _ = doRequest(t, srv, http.MethodPost, "/notify-order", []byte(`{"order_id":"ORDER-PUSH-001","total":12876,"price":12000,"mdr":876,"fee":0}`), notifyHeaders)
 	if status != 200 {
 		t.Fatalf("notify ulang = %d, mau 200", status)
 	}
-	status, body = doRequest(t, srv, http.MethodGet, "/notified-orders", nil, nil)
+	status, body = doRequest(t, srv, http.MethodGet, "/notified-orders", nil, map[string]string{"Cookie": cookie})
 	if status != 200 || !strings.Contains(string(body), `"count":1`) {
 		t.Fatalf("notified-orders setelah push ulang = %d %s, mau count 1", status, body)
 	}
 }
 
 func TestNotifyOrderMembangunkanLoopInternal(t *testing.T) {
+	// DIPERBARUI (perubahan perilaku disengaja, kontrak §3.4):
+	// /notify-order kini wajib token push NOTIFY_PUSH_TOKEN.
 	srv := NewServer(testConfig(t, writeDummyData(t)), store.NewMemoryStore())
 	wake := make(chan struct{}, 1)
 	srv.SetWireWake(wake)
-	status, body := doRequest(t, srv, http.MethodPost, "/notify-order", []byte(`{"order_id":"ORDER-WAKE-001","total":12876,"price":12000,"mdr":876,"fee":0}`), map[string]string{"Content-Type": "application/json"})
+	status, body := doRequest(t, srv, http.MethodPost, "/notify-order", []byte(`{"order_id":"ORDER-WAKE-001","total":12876,"price":12000,"mdr":876,"fee":0}`), map[string]string{"Content-Type": "application/json", "Authorization": "Bearer TOKEN-PUSH-TEST"})
 	if status != 200 || !strings.Contains(string(body), `"triggered":true`) {
 		t.Fatalf("notify dengan loop internal = %d %s, mau 200 triggered true", status, body)
 	}

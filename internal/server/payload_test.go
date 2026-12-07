@@ -1,0 +1,401 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"gopay-merchant-go/internal/gobiz"
+	"gopay-merchant-go/internal/store"
+	"gopay-merchant-go/internal/types"
+)
+
+func writeInquiryDummyData(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	orders := `[]`
+	mutations := `[
+		{"transaction_id":"01a1867d-b620-7000-838c-b6c85363a165","amount":12876,"transacted_at":"2026-10-29T10:05:00Z","source":"mock-gobiz-lokal","status":"settlement","payment_type":"QRIS"},
+		{"transaction_id":"TX-MDR-LAIN","amount":12876,"transacted_at":"2026-10-29T10:06:00Z","source":"mock-gobiz-lokal"}
+	]`
+	if err := os.WriteFile(filepath.Join(dir, "orders.dummy.json"), []byte(orders), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "mutations.dummy.json"), []byte(mutations), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestInquirySinkronMockDanValidasi(t *testing.T) {
+	// Token kosong di server -> 500 konfigurasi-tidak-valid.
+	cfgEmpty := testConfig(t, writeInquiryDummyData(t))
+	cfgEmpty.PollerInternalToken = ""
+	srvEmpty := NewServer(cfgEmpty, store.NewMemoryStore())
+	status, _ := doRequest(t, srvEmpty, http.MethodPost, "/inquiry", []byte(`{}`), map[string]string{"Content-Type": "application/json"})
+	if status != 500 {
+		t.Fatalf("inquiry token server kosong = %d, mau 500", status)
+	}
+
+	srv := NewServer(testConfig(t, writeInquiryDummyData(t)), store.NewMemoryStore())
+	validBody := []byte(`{
+		"order_id":"2tbTdtnnSv1d4ctV1pm4K",
+		"total_snapshot":12876,
+		"price":12000,
+		"fee":0,
+		"mdr":876,
+		"created_at":"2026-10-29T10:00:00Z",
+		"expiry_at":"2026-10-29T11:00:00Z",
+		"grace_end_at":"2026-10-29T11:15:00Z",
+		"status":"PENDING"
+	}`)
+
+	// Tanpa token / token salah -> 401.
+	status, _ = doRequest(t, srv, http.MethodPost, "/inquiry", validBody, map[string]string{"Content-Type": "application/json"})
+	if status != 401 {
+		t.Fatalf("inquiry tanpa token = %d, mau 401", status)
+	}
+	status, _ = doRequest(t, srv, http.MethodPost, "/inquiry", validBody, map[string]string{"Content-Type": "application/json", "Authorization": "Bearer SALAH"})
+	if status != 401 {
+		t.Fatalf("inquiry token salah = %d, mau 401", status)
+	}
+
+	authHdr := map[string]string{"Content-Type": "application/json", "Authorization": "Bearer TOKEN-INTERNAL-TEST"}
+
+	// Validasi input wajib (termasuk mdr wajib dari backend dan rentang 199-1999) -> 400.
+	badPayloads := []string{
+		`{"order_id":"","total_snapshot":12876,"price":12000,"fee":0,"mdr":876,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`,
+		`{"order_id":"ORD-NOMDR","total_snapshot":12876,"price":12000,"fee":0,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`,
+		`{"order_id":"ORD-NOPRICE","total_snapshot":12876,"fee":0,"mdr":876,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`,
+		`{"order_id":"ORD-MDRLOW","total_snapshot":12100,"price":12000,"fee":0,"mdr":100,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`,
+		`{"order_id":"ORD-MDRHIGH","total_snapshot":14000,"price":12000,"fee":0,"mdr":2000,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`,
+		`{"order_id":"ORD-MISMATCH","total_snapshot":12999,"price":12000,"fee":0,"mdr":876,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`,
+		`{"order_id":"ORD-PAID","total_snapshot":12876,"price":12000,"fee":0,"mdr":876,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PAID"}`,
+		`{"order_id":"ORD-BADTIME","total_snapshot":12876,"price":12000,"fee":0,"mdr":876,"created_at":"bukan-waktu","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`,
+	}
+	for i, p := range badPayloads {
+		status, body := doRequest(t, srv, http.MethodPost, "/inquiry", []byte(p), authHdr)
+		if status != 400 {
+			t.Fatalf("kasus invalid %d = %d %s, mau 400", i, status, body)
+		}
+	}
+
+	// Match sukses memakai angka contoh PRD §5.
+	status, body := doRequest(t, srv, http.MethodPost, "/inquiry", validBody, authHdr)
+	if status != 200 {
+		t.Fatalf("inquiry match = %d %s, mau 200", status, body)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp["matched"] != true || resp["transaction_id"] != "01a1867d-b620-7000-838c-b6c85363a165" || resp["amount"] != float64(12876) || resp["mdr_cocok"] != true || resp["reason"] != "nominal-persis" || resp["checked_at"] == "" {
+		t.Fatalf("inquiry match body = %+v", resp)
+	}
+
+	// Inquiry ulang order yang sama tetap idempotent (matched true).
+	status, body2 := doRequest(t, srv, http.MethodPost, "/inquiry", validBody, authHdr)
+	if status != 200 || !strings.Contains(string(body2), `"matched":true`) {
+		t.Fatalf("inquiry ulang = %d %s, mau 200 matched true", status, body2)
+	}
+
+	// Order lain dengan total beda -> 200 matched false + reason.
+	noMatchBody := []byte(`{
+		"order_id":"ORD-BELUM-BAYAR",
+		"total_snapshot":15876,
+		"price":15000,
+		"fee":0,
+		"mdr":876,
+		"created_at":"2099-01-01T10:00:00Z",
+		"expiry_at":"2099-01-01T11:00:00Z",
+		"grace_end_at":"2099-01-01T11:15:00Z",
+		"status":"PENDING"
+	}`)
+	status, body3 := doRequest(t, srv, http.MethodPost, "/inquiry", noMatchBody, authHdr)
+	if status != 200 {
+		t.Fatalf("inquiry no match = %d %s, mau 200", status, body3)
+	}
+	var noMatch map[string]any
+	_ = json.Unmarshal(body3, &noMatch)
+	if noMatch["matched"] != false || noMatch["transaction_id"] != nil || noMatch["reason"] == "" {
+		t.Fatalf("inquiry no match body = %+v", noMatch)
+	}
+}
+
+func TestInquiryGobizModeDanTanpaFallback(t *testing.T) {
+	// Tanpa sesi GoBiz valid -> 500 sumber-gobiz-error, TIDAK jatuh ke mock.
+	cfgNoSess := testConfig(t, writeInquiryDummyData(t))
+	cfgNoSess.Source = "gobiz"
+	srvNoSess := NewServer(cfgNoSess, store.NewMemoryStore())
+	validBody := []byte(`{
+		"order_id":"2tbTdtnnSv1d4ctV1pm4K",
+		"total_snapshot":12876,
+		"price":12000,
+		"fee":0,
+		"mdr":876,
+		"created_at":"2026-10-29T10:00:00Z",
+		"expiry_at":"2026-10-29T11:00:00Z",
+		"grace_end_at":"2026-10-29T11:15:00Z",
+		"status":"PENDING"
+	}`)
+	authHdr := map[string]string{"Content-Type": "application/json", "Authorization": "Bearer TOKEN-INTERNAL-TEST"}
+	status, body := doRequest(t, srvNoSess, http.MethodPost, "/inquiry", validBody, authHdr)
+	if status != 500 || !strings.Contains(string(body), "sumber-gobiz-error") {
+		t.Fatalf("inquiry gobiz tanpa sesi = %d %s, mau 500 sumber-gobiz-error", status, body)
+	}
+
+	// Mode gobiz dengan sesi terenkripsi + mock GoBiz (nominal minor 1287600 -> 12876).
+	mockGobiz := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"transaction_id":"01a1867d-b620-7000-838c-b6c85363a165","amount":1287600,"transacted_at":"2026-10-29T10:05:00Z"}]}`))
+	}))
+	defer mockGobiz.Close()
+
+	sesiPath := filepath.Join(t.TempDir(), ".gobiz-session.json")
+	if err := gobiz.SaveSessionWithKey(sesiPath, &gobiz.Session{
+		AccessToken: "ACCESS-SECRET-TOKEN", RefreshToken: "REFRESH-SECRET-TOKEN",
+		ExpiresAt: "2099-01-01T00:00:00Z", MerchantID: "MERCHANT-TEST",
+	}, testSessionKeyBytes); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(t, writeInquiryDummyData(t))
+	cfg.Source = "gobiz"
+	cfg.Gobiz.BaseURL = mockGobiz.URL
+	cfg.Gobiz.SessionFile = sesiPath
+	cfg.Gobiz.EnforceAllowlist = true
+	srv := NewServer(cfg, store.NewMemoryStore())
+
+	status, body = doRequest(t, srv, http.MethodPost, "/inquiry", validBody, authHdr)
+	if status != 200 || !strings.Contains(string(body), `"matched":true`) || !strings.Contains(string(body), `"amount":12876`) {
+		t.Fatalf("inquiry gobiz live mock = %d %s, mau 200 matched true amount 12876", status, body)
+	}
+}
+
+func TestCheckStatus(t *testing.T) {
+	srv := NewServer(testConfig(t, writeInquiryDummyData(t)), store.NewMemoryStore())
+	seedAdmin(t, srv)
+	seedViewer(t, srv)
+	viewerCookie := loginCookie(t, srv, "viewer1", "password123")
+	tokenHdr := map[string]string{"Authorization": "Bearer TOKEN-INTERNAL-TEST"}
+
+	// Tanpa token dan tanpa sesi -> 401.
+	status, _ := doRequest(t, srv, http.MethodGet, "/status?order_id=ORD-1", nil, nil)
+	if status != 401 {
+		t.Fatalf("status tanpa auth = %d, mau 401", status)
+	}
+	// Token salah -> 401.
+	status, _ = doRequest(t, srv, http.MethodGet, "/status?order_id=ORD-1", nil, map[string]string{"Authorization": "Bearer SALAH"})
+	if status != 401 {
+		t.Fatalf("status token salah = %d, mau 401", status)
+	}
+	// order_id kosong -> 400.
+	status, _ = doRequest(t, srv, http.MethodGet, "/status", nil, tokenHdr)
+	if status != 400 {
+		t.Fatalf("status tanpa order_id = %d, mau 400", status)
+	}
+	// Order tidak dikenal -> 404.
+	status, _ = doRequest(t, srv, http.MethodGet, "/status?order_id=TIDAK-ADA", nil, tokenHdr)
+	if status != 404 {
+		t.Fatalf("status order tidak dikenal = %d, mau 404", status)
+	}
+
+	// Inquiry match -> status menjadi MATCHED (bisa dibaca pakai token mesin maupun sesi viewer).
+	inquiryBody := []byte(`{
+		"order_id":"2tbTdtnnSv1d4ctV1pm4K",
+		"total_snapshot":12876,
+		"price":12000,
+		"fee":0,
+		"mdr":876,
+		"created_at":"2026-10-29T10:00:00Z",
+		"expiry_at":"2026-10-29T11:00:00Z",
+		"grace_end_at":"2026-10-29T11:15:00Z",
+		"status":"PENDING"
+	}`)
+	status, _ = doRequest(t, srv, http.MethodPost, "/inquiry", inquiryBody, map[string]string{"Content-Type": "application/json", "Authorization": "Bearer TOKEN-INTERNAL-TEST"})
+	if status != 200 {
+		t.Fatalf("inquiry = %d, mau 200", status)
+	}
+	status, body := doRequest(t, srv, http.MethodGet, "/status?order_id=2tbTdtnnSv1d4ctV1pm4K", nil, tokenHdr)
+	if status != 200 || !strings.Contains(string(body), `"status":"MATCHED"`) {
+		t.Fatalf("status MATCHED via token = %d %s", status, body)
+	}
+	status, body = doRequest(t, srv, http.MethodGet, "/status?order_id=2tbTdtnnSv1d4ctV1pm4K&transaction_id=01a1867d-b620-7000-838c-b6c85363a165", nil, map[string]string{"Cookie": viewerCookie})
+	if status != 200 || !strings.Contains(string(body), `"status":"MATCHED"`) {
+		t.Fatalf("status MATCHED via viewer session = %d %s", status, body)
+	}
+	// Filter transaction_id salah -> 404.
+	status, _ = doRequest(t, srv, http.MethodGet, "/status?order_id=2tbTdtnnSv1d4ctV1pm4K&transaction_id=LAIN", nil, tokenHdr)
+	if status != 404 {
+		t.Fatalf("status filter tx salah = %d, mau 404", status)
+	}
+
+	// Status PENDING -> EXPIRED bila grace_end_at sudah lewat.
+	srv.RecordOrderStatus(OrderStatusRecord{
+		OrderID:    "ORD-EXP",
+		Status:     OrderStatusPending,
+		GraceEndAt: "2020-01-01T00:00:00Z",
+		UpdatedAt:  "2020-01-01T00:00:00Z",
+	})
+	status, body = doRequest(t, srv, http.MethodGet, "/status?order_id=ORD-EXP", nil, tokenHdr)
+	if status != 200 || !strings.Contains(string(body), `"status":"EXPIRED"`) {
+		t.Fatalf("status EXPIRED = %d %s", status, body)
+	}
+
+	// Status SETTLED & REJECTED terbaca apa adanya dan SETTLED tidak turun ke PENDING.
+	srv.RecordOrderStatus(OrderStatusRecord{OrderID: "ORD-SETTLED", Status: OrderStatusSettled, TransactionID: types.StrPtr("TX-S"), UpdatedAt: time.Now().UTC().Format(time.RFC3339)})
+	srv.RecordOrderStatus(OrderStatusRecord{OrderID: "ORD-SETTLED", Status: OrderStatusPending, UpdatedAt: time.Now().UTC().Format(time.RFC3339)})
+	status, body = doRequest(t, srv, http.MethodGet, "/status?order_id=ORD-SETTLED", nil, tokenHdr)
+	if status != 200 || !strings.Contains(string(body), `"status":"SETTLED"`) {
+		t.Fatalf("status SETTLED = %d %s", status, body)
+	}
+	srv.RecordOrderStatus(OrderStatusRecord{OrderID: "ORD-REJ", Status: OrderStatusRejected, UpdatedAt: time.Now().UTC().Format(time.RFC3339)})
+	status, body = doRequest(t, srv, http.MethodGet, "/status?order_id=ORD-REJ", nil, tokenHdr)
+	if status != 200 || !strings.Contains(string(body), `"status":"REJECTED"`) {
+		t.Fatalf("status REJECTED = %d %s", status, body)
+	}
+}
+
+func TestAllowlistFailClosedStartupServer(t *testing.T) {
+	cfg := testConfig(t, writeInquiryDummyData(t))
+	cfg.Gobiz.TransactionsPath = "/di-luar-allowlist"
+	if _, _, err := NewServerFromConfig(cfg); err == nil {
+		t.Fatal("NewServerFromConfig harus menolak start bila path GoBiz di luar allowlist")
+	}
+}
+
+func TestRotasiTokenMesinDanPasswordHTTP(t *testing.T) {
+	// 1. Rotasi POLLER_INTERNAL_TOKEN: token lama ditolak 401, token baru diterima 200.
+	cfg1 := testConfig(t, writeInquiryDummyData(t))
+	cfg1.PollerInternalToken = "TOKEN-LAMA"
+	srv1 := NewServer(cfg1, store.NewMemoryStore())
+	if status, _ := doRequest(t, srv1, http.MethodGet, "/status?order_id=X", nil, map[string]string{"Authorization": "Bearer TOKEN-LAMA"}); status != 404 {
+		t.Fatalf("sebelum rotasi dengan TOKEN-LAMA = %d, mau 404 (lolos auth)", status)
+	}
+
+	cfg2 := testConfig(t, writeInquiryDummyData(t))
+	cfg2.PollerInternalToken = "TOKEN-BARU"
+	srv2 := NewServer(cfg2, store.NewMemoryStore())
+	if status, _ := doRequest(t, srv2, http.MethodGet, "/status?order_id=X", nil, map[string]string{"Authorization": "Bearer TOKEN-LAMA"}); status != 401 {
+		t.Fatalf("setelah rotasi dengan TOKEN-LAMA = %d, mau 401", status)
+	}
+	if status, _ := doRequest(t, srv2, http.MethodPost, "/mdr/reserve", []byte(`{"order_id":"O1","price":1000}`), map[string]string{"Content-Type": "application/json", "Authorization": "Bearer TOKEN-LAMA"}); status != 401 {
+		t.Fatalf("mdr/reserve TOKEN-LAMA setelah rotasi = %d, mau 401", status)
+	}
+	if status, _ := doRequest(t, srv2, http.MethodPost, "/mdr/reserve", []byte(`{"order_id":"O1","price":1000}`), map[string]string{"Content-Type": "application/json", "Authorization": "Bearer TOKEN-BARU"}); status != 200 {
+		t.Fatalf("mdr/reserve TOKEN-BARU setelah rotasi = %d, mau 200", status)
+	}
+
+	// 2. Rotasi NOTIFY_PUSH_TOKEN: token lama ditolak 401, token baru 200.
+	cfg2.NotifyPushToken = "PUSH-BARU"
+	srv3 := NewServer(cfg2, store.NewMemoryStore())
+	push := []byte(`{"order_id":"ORDER-ROT","total":12876,"price":12000,"mdr":876,"fee":0}`)
+	if status, _ := doRequest(t, srv3, http.MethodPost, "/notify-order", push, map[string]string{"Content-Type": "application/json", "Authorization": "Bearer TOKEN-PUSH-TEST"}); status != 401 {
+		t.Fatalf("notify token lama setelah rotasi = %d, mau 401", status)
+	}
+	if status, _ := doRequest(t, srv3, http.MethodPost, "/notify-order", push, map[string]string{"Content-Type": "application/json", "Authorization": "Bearer PUSH-BARU"}); status != 200 {
+		t.Fatalf("notify token baru setelah rotasi = %d, mau 200", status)
+	}
+
+	// 3. Ganti password via HTTP POST /auth/password: cabut sesi + rate limit.
+	seedAdmin(t, srv3)
+	cookie := loginCookie(t, srv3, "admin", "password123")
+	status, body := doRequest(t, srv3, http.MethodPost, "/auth/password",
+		[]byte(`{"old_password":"password123","new_password":"passwordBaru123"}`),
+		map[string]string{"Content-Type": "application/json", "Cookie": cookie})
+	if status != 200 || !strings.Contains(string(body), `"ok":true`) {
+		t.Fatalf("POST /auth/password = %d %s, mau 200 ok", status, body)
+	}
+	// Sesi lama ditolak 401.
+	if status, _ := doRequest(t, srv3, http.MethodGet, "/auth/me", nil, map[string]string{"Cookie": cookie}); status != 401 {
+		t.Fatalf("sesi lama setelah ganti password = %d, mau 401", status)
+	}
+	// Password lama ditolak 401, password baru diterima 200.
+	if status, _ := doRequest(t, srv3, http.MethodPost, "/auth/login", []byte(`{"username":"admin","password":"password123"}`), map[string]string{"Content-Type": "application/json"}); status != 401 {
+		t.Fatalf("login password lama = %d, mau 401", status)
+	}
+	cookieNew := loginCookie(t, srv3, "admin", "passwordBaru123")
+	// Rate limit di /auth/password: 5 gagal -> ke-6 429.
+	for i := 0; i < 5; i++ {
+		st, _ := doRequest(t, srv3, http.MethodPost, "/auth/password",
+			[]byte(`{"old_password":"salah","new_password":"passwordBaru999"}`),
+			map[string]string{"Content-Type": "application/json", "Cookie": cookieNew})
+		if st != 401 {
+			t.Fatalf("ganti password salah ke-%d = %d, mau 401", i+1, st)
+		}
+	}
+	if st, _ := doRequest(t, srv3, http.MethodPost, "/auth/password",
+		[]byte(`{"old_password":"passwordBaru123","new_password":"passwordBaru999"}`),
+		map[string]string{"Content-Type": "application/json", "Cookie": cookieNew}); st != 429 {
+		t.Fatalf("ganti password ke-6 = %d, mau 429", st)
+	}
+}
+
+func TestAntiBocorTokenDanSesiDiResponseDanLog(t *testing.T) {
+	mockGobiz := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer mockGobiz.Close()
+
+	sesiPath := filepath.Join(t.TempDir(), ".gobiz-session.json")
+	if err := gobiz.SaveSessionWithKey(sesiPath, &gobiz.Session{
+		AccessToken: "ACCESS-SECRET-TOKEN", RefreshToken: "REFRESH-SECRET-TOKEN",
+		ExpiresAt: "2099-01-01T00:00:00Z", MerchantID: "MERCHANT-RAHASIA-TEST",
+	}, testSessionKeyBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := testConfig(t, writeInquiryDummyData(t))
+	cfg.Source = "gobiz"
+	cfg.Gobiz.BaseURL = mockGobiz.URL
+	cfg.Gobiz.SessionFile = sesiPath
+	cfg.Gobiz.EnforceAllowlist = true
+	srv := NewServer(cfg, store.NewMemoryStore())
+	seedAdmin(t, srv)
+	cookie := loginCookie(t, srv, "admin", "password123")
+
+	var logBuf bytes.Buffer
+	oldOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(oldOut)
+
+	var allBodies strings.Builder
+	paths := []struct {
+		method string
+		path   string
+		body   []byte
+		hdr    map[string]string
+	}{
+		{http.MethodGet, "/health", nil, nil},
+		{http.MethodGet, "/mutations", nil, nil},
+		{http.MethodGet, "/ui/config", nil, map[string]string{"Cookie": cookie}},
+		{http.MethodGet, "/proposals", nil, map[string]string{"Cookie": cookie}},
+		{http.MethodGet, "/audit", nil, map[string]string{"Cookie": cookie}},
+		{http.MethodPost, "/inquiry", []byte(`{"order_id":"O1","total_snapshot":12876,"price":12000,"fee":0,"mdr":876,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`), map[string]string{"Content-Type": "application/json", "Authorization": "Bearer TOKEN-INTERNAL-TEST"}},
+		{http.MethodGet, "/.gobiz-session.json", nil, map[string]string{"Cookie": cookie}},
+	}
+	for _, tc := range paths {
+		_, b := doRequest(t, srv, tc.method, tc.path, tc.body, tc.hdr)
+		allBodies.Write(b)
+		allBodies.WriteByte('\n')
+	}
+
+	combined := allBodies.String() + "\n" + logBuf.String()
+	for _, secret := range []string{
+		"ACCESS-SECRET-TOKEN",
+		"REFRESH-SECRET-TOKEN",
+		"TOKEN-INTERNAL-TEST",
+		"TOKEN-PUSH-TEST",
+		string(testSessionKeyBytes),
+	} {
+		if strings.Contains(combined, secret) {
+			t.Fatalf("secret %q bocor ke response atau log!", secret)
+		}
+	}
+}

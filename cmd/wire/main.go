@@ -168,6 +168,11 @@ func main() {
 		os.Exit(1)
 	}
 	cfg := gobiz.ConfigFromEnv()
+	// ASUMSI (P5, belum dikunci lead): tolak start bila path GoBiz di luar allowlist.
+	if err := cfg.ValidateAllowlist(); err != nil {
+		fmt.Fprintf(os.Stderr, "wire: %s\n", err.Error())
+		os.Exit(1)
+	}
 	ctx := context.Background()
 
 	if !*loop {

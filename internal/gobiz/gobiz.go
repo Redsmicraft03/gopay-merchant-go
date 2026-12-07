@@ -29,8 +29,11 @@
 //     refresh tanpa phone_number MASIH BELUM TERBUKTI LIVE dan wajib
 //     divalidasi saat uji akun dummy.
 //   - File sesi TIDAK BOLEH di-commit atau dikirim ke siapa pun;
-//     token di dalamnya plaintext. Lindungi file itu dengan izin
-//     file OS, jangan taruh di folder yang di-share / di-backup publik.
+//     isinya TERENKRIPSI AES-256-GCM (lihat session_crypto.go,
+//     kunci dari env GOBIZ_SESSION_KEY). Tanpa kunci yang benar,
+//     sesi tidak bisa dipakai — wajib login ulang OTP. Lindungi
+//     file itu dengan izin file OS, jangan taruh di folder yang
+//     di-share / di-backup publik.
 //
 // ENDPOINT TRANSAKSI:
 // GET {GOBIZ_BASE_URL}/merchant-analytics/v2/merchants/transactions
@@ -51,8 +54,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
-	"net/url"
+	urlpkg "net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,6 +132,12 @@ type Config struct {
 	RefreshPath        string
 	MerchantConfigPath string
 	HTTPClient         *http.Client // Nil = default client dengan timeout.
+	// SessionKey adalah kunci enkripsi sesi (32 byte, dari env
+	// GOBIZ_SESSION_KEY). Tidak pernah di-log / diserialisasi.
+	SessionKey []byte
+	// ASUMSI (P5, belum dikunci lead): true dari ConfigFromEnv; di luar
+	// allowlist diblokir fail-closed saat runtime.
+	EnforceAllowlist bool
 }
 
 const (
@@ -242,7 +252,7 @@ func ConfigFromEnv() Config {
 		}
 		return def
 	}
-	return Config{
+	cfg := Config{
 		BaseURL: base, AuthBaseURL: auth,
 		MerchantID:         nonEmptyEnv("GOBIZ_MERCHANT_ID"),
 		SessionFile:        sessionFile,
@@ -251,7 +261,23 @@ func ConfigFromEnv() Config {
 		VerifyPath:         pathOr("GOBIZ_VERIFY_PATH", DefaultVerifyPath),
 		RefreshPath:        pathOr("GOBIZ_REFRESH_PATH", DefaultRefreshPath),
 		MerchantConfigPath: pathOr("GOBIZ_MERCHANT_CONFIG_PATH", DefaultMerchantConfigPath),
+		EnforceAllowlist:   true,
 	}
+	// Kunci enkripsi sesi (hanya dari env, tidak pernah di-log).
+	// Env terisi tapi tidak valid -> kunci kosong + peringatan;
+	// sesi lama tidak bisa dipakai sampai kunci benar diisi.
+	if key, err := SessionKeyFromEnv(); err != nil {
+		log.Print("[gobiz] PERINGATAN: GOBIZ_SESSION_KEY tidak valid (bukan base64 32 byte); sesi GoBiz tidak bisa dipakai sampai kunci benar diisi.")
+	} else {
+		cfg.SessionKey = key
+	}
+	// Allowlist §13.1 mengikat nilai DEFAULT. Override path lewat env
+	// tanpa mengubah dokumen kontrak adalah celah — dicatat di log
+	// supaya ketahuan, bukan ditelan diam-diam.
+	if err := cfg.ValidateAllowlist(); err != nil {
+		log.Printf("[gobiz] PERINGATAN allowlist: %s", err.Error())
+	}
+	return cfg
 }
 
 // Source adalah saklar sumber: "mock" (default) atau "gobiz".
@@ -321,7 +347,23 @@ func asMap(v any) (map[string]any, bool) {
 	return m, ok
 }
 
-// --- Penyimpanan sesi (file lokal service saja) ---
+// --- Penyimpanan sesi (file lokal service saja, TERENKRIPSI) ---
+//
+// LoadSession / SaveSession / LoadSessionWithKey / SaveSessionWithKey
+// ada di session_crypto.go — tidak ada lagi baca/tulis file sesi
+// langsung di file ini. File di disk berisi envelope AES-256-GCM,
+// bukan token yang bisa dibaca.
+
+// sessionKey mengembalikan kunci enkripsi sesi untuk Config ini:
+// field SessionKey bila diisi (dari ConfigFromEnv / tes), bila tidak
+// dibaca dari env GOBIZ_SESSION_KEY saat itu.
+func (c Config) sessionKey() []byte {
+	if len(c.SessionKey) == 32 {
+		return c.SessionKey
+	}
+	key, _ := SessionKeyFromEnv()
+	return key
+}
 
 func parseSession(raw any) (*Session, bool) {
 	m, ok := asMap(raw)
@@ -357,47 +399,6 @@ func parseSession(raw any) (*Session, bool) {
 	return s, true
 }
 
-// LoadSession memuat sesi dari file. File hilang -> (nil, nil)
-// (pemanggil harus gagal jelas, bukan fallback ke mock). File ada
-// tapi JSON rusak / field tidak lengkap -> error sesi-tidak-valid.
-// TIDAK PERNAH mengembalikan sesi setengah jadi.
-func LoadSession(sessionFile string) (*Session, error) {
-	text, err := os.ReadFile(sessionFile)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, gobizErr(CodeSessionInvalid, "File sesi GoBiz tidak bisa dibaca (%s).", sessionFile)
-	}
-	var parsed any
-	if err := json.Unmarshal(text, &parsed); err != nil {
-		return nil, gobizErr(CodeSessionInvalid, "File sesi GoBiz bukan JSON yang valid (%s).", sessionFile)
-	}
-	s, ok := parseSession(parsed)
-	if !ok {
-		return nil, gobizErr(CodeSessionInvalid, "File sesi GoBiz tidak lengkap (butuh accessToken, refreshToken, expiresAt yang valid) (%s).", sessionFile)
-	}
-	return s, nil
-}
-
-// SaveSession menyimpan sesi ke file lokal. Hanya field sesi yang
-// ditulis — TIDAK PERNAH nomor HP atau OTP.
-func SaveSession(sessionFile string, session *Session) error {
-	body, err := json.MarshalIndent(session, "", "  ")
-	if err != nil {
-		return gobizErr(CodeGobizError, "Gagal menyimpan file sesi GoBiz (%s).", sessionFile)
-	}
-	if dir := filepath.Dir(sessionFile); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return gobizErr(CodeGobizError, "Gagal menyimpan file sesi GoBiz (%s).", sessionFile)
-		}
-	}
-	if err := os.WriteFile(sessionFile, body, 0o600); err != nil {
-		return gobizErr(CodeGobizError, "Gagal menyimpan file sesi GoBiz (%s).", sessionFile)
-	}
-	return nil
-}
-
 // IsSessionExpiredOrNear adalah true bila sesi sudah lewat /
 // mendekati kedaluwarsa (margin 5 menit).
 func IsSessionExpiredOrNear(session *Session, now time.Time, margin time.Duration) bool {
@@ -415,7 +416,32 @@ func IsSessionExpiredOrNear(session *Session, now time.Time, margin time.Duratio
 // / gagal jaringan / timeout -> sumber-gobiz-error.
 // TIDAK PERNAH fallback ke mock, TIDAK PERNAH menelan error.
 // Pesan error TIDAK PERNAH menyertakan nomor HP / OTP / token.
-func (c Config) do(ctx context.Context, method, url string, headers map[string]string, body any) (*http.Response, error) {
+//
+// Jejak pemakaian (§13.2): setiap panggilan GoBiz dicatat di log
+// (method + path + waktu + hasil, TANPA token, tanpa header, tanpa
+// body, tanpa query) supaya pemakaian di luar aplikasi ketahuan.
+func (c Config) do(ctx context.Context, method, url string, headers map[string]string, body any) (res *http.Response, err error) {
+	start := time.Now()
+	path := url
+	if u, uerr := urlpkg.Parse(url); uerr == nil {
+		path = u.Path
+	}
+	defer func() {
+		status := 0
+		if res != nil {
+			status = res.StatusCode
+		}
+		code := ""
+		var ge *Error
+		if err != nil && errors.As(err, &ge) {
+			code = string(ge.Code)
+		}
+		log.Printf("[gobiz] %s %s -> status=%d kode=%s durasi=%s", method, path, status, code, time.Since(start).Round(time.Millisecond))
+	}()
+	// ASUMSI (P5, belum dikunci lead): fail-closed allowlist saat runtime.
+	if c.EnforceAllowlist && !AllowedGobizPaths[path] {
+		return nil, gobizErr(CodeConfigInvalid, "Path GoBiz (%s) di luar allowlist §6.2; panggilan diblokir (fail-closed).", path)
+	}
 	var reader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -431,7 +457,7 @@ func (c Config) do(ctx context.Context, method, url string, headers map[string]s
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	res, err := c.client().Do(req)
+	res, err = c.client().Do(req)
 	if err != nil {
 		return nil, gobizErr(CodeGobizError, "Gagal menghubungi GoBiz (%s): %s.", url, err.Error())
 	}
@@ -872,7 +898,7 @@ func (c Config) resolveSessionForFetch(ctx context.Context, opts FetchOptions) (
 		}
 		return opts.Session, nil
 	}
-	stored, err := LoadSession(c.SessionFile)
+	stored, err := LoadSessionWithKey(c.SessionFile, c.sessionKey())
 	if err != nil {
 		return nil, err
 	}
@@ -890,7 +916,7 @@ func (c Config) resolveSessionForFetch(ctx context.Context, opts FetchOptions) (
 		if refreshed.OutletName == "" {
 			refreshed.OutletName = stored.OutletName
 		}
-		if err := SaveSession(c.SessionFile, refreshed); err != nil {
+		if err := SaveSessionWithKey(c.SessionFile, refreshed, c.sessionKey()); err != nil {
 			return nil, err
 		}
 		return refreshed, nil
@@ -938,7 +964,7 @@ func (c Config) FetchTransactionsDetailed(ctx context.Context, opts FetchOptions
 	var all []types.Mutasi
 	skippedTotal := 0
 	for page := 0; page < maxPages; page++ {
-		params := url.Values{}
+		params := urlpkg.Values{}
 		params.Set("merchant_ids", effectiveMerchantID)
 		params.Set("statuses", TransactionStatuses)
 		params.Set("payment_types", TransactionPaymentTypes)
