@@ -92,6 +92,34 @@ type Session struct {
 	UserAgent  string    `json:"user_agent"`
 }
 
+// --- Push notification dedupe + checkpoint (docs/contracts/payment-notification.md A1) ---
+
+// PushedTransaction menyimpan status pengiriman mutasi QRIS ke backend
+// (dedupe durable dengan primary key transaction_id).
+// ASUMSI (payment-notification §11.5, belum dikunci lead): skema tabel dedupe.
+type PushedTransaction struct {
+	TransactionID string     `gorm:"primaryKey" json:"transaction_id"`
+	Amount        int64      `gorm:"not null" json:"amount"`
+	MutatedAt     string     `gorm:"not null" json:"mutated_at"`
+	Status        string     `gorm:"not null;index" json:"status"`
+	HTTPStatus    int        `gorm:"not null;default:0" json:"http_status"`
+	Attempts      int        `gorm:"not null;default:0" json:"attempts"`
+	LastError     string     `json:"last_error"`
+	FirstSeenAt   time.Time  `gorm:"not null" json:"first_seen_at"`
+	PushedAt      *time.Time `json:"pushed_at"`
+	UpdatedAt     time.Time  `gorm:"not null" json:"updated_at"`
+}
+
+// PushCheckpoint menyimpan posisi polling terakhir supaya restart
+// tidak mengirim ulang semua transaksi.
+// ASUMSI (payment-notification §11.5, belum dikunci lead): skema checkpoint.
+type PushCheckpoint struct {
+	Key              string    `gorm:"primaryKey" json:"key"`
+	LastPolledAt     time.Time `gorm:"not null" json:"last_polled_at"`
+	LastTransactedAt string    `json:"last_transacted_at"`
+	UpdatedAt        time.Time `gorm:"not null" json:"updated_at"`
+}
+
 // Store adalah antarmuka store yang dipakai reserve dan server.
 // Implementasinya: MemoryStore (tes/demo) atau PostgresStore (produksi).
 type Store interface {
@@ -118,6 +146,13 @@ type Store interface {
 	UpdateSession(s *Session) error
 	DeleteSession(id string) error
 	DeleteSessionsByUser(userID string) error
+	// --- Push notification dedupe + checkpoint (A1) ---
+	GetPushedTransaction(txID string) (*PushedTransaction, error)
+	UpsertPushedTransaction(tx *PushedTransaction) error
+	ListPushedTransactionsByStatus(status string) ([]*PushedTransaction, error)
+	CountPushedTransactionsByStatus(status string) (int64, error)
+	GetPushCheckpoint(key string) (*PushCheckpoint, error)
+	SavePushCheckpoint(cp *PushCheckpoint) error
 	Close() error
 }
 
@@ -133,6 +168,8 @@ type MemoryStore struct {
 	usersByID    map[string]*User
 	usersByName  map[string]*User
 	sessions     map[string]*Session
+	pushedTxs    map[string]*PushedTransaction
+	checkpoints  map[string]*PushCheckpoint
 }
 
 // NewMemoryStore membuat MemoryStore kosong.
@@ -143,6 +180,8 @@ func NewMemoryStore() *MemoryStore {
 		usersByID:    make(map[string]*User),
 		usersByName:  make(map[string]*User),
 		sessions:     make(map[string]*Session),
+		pushedTxs:    make(map[string]*PushedTransaction),
+		checkpoints:  make(map[string]*PushCheckpoint),
 	}
 }
 
@@ -375,6 +414,90 @@ func (s *MemoryStore) DeleteSessionsByUser(userID string) error {
 	return nil
 }
 
+// ---------- Push notification (MemoryStore) ----------
+
+func copyPushedTransaction(tx *PushedTransaction) *PushedTransaction {
+	if tx == nil {
+		return nil
+	}
+	c := *tx
+	if tx.PushedAt != nil {
+		t := *tx.PushedAt
+		c.PushedAt = &t
+	}
+	return &c
+}
+
+func copyPushCheckpoint(cp *PushCheckpoint) *PushCheckpoint {
+	if cp == nil {
+		return nil
+	}
+	c := *cp
+	return &c
+}
+
+func (s *MemoryStore) GetPushedTransaction(txID string) (*PushedTransaction, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return copyPushedTransaction(s.pushedTxs[txID]), nil
+}
+
+func (s *MemoryStore) UpsertPushedTransaction(tx *PushedTransaction) error {
+	if tx == nil || tx.TransactionID == "" {
+		return errors.New("transaction_id tidak boleh kosong")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pushedTxs == nil {
+		s.pushedTxs = make(map[string]*PushedTransaction)
+	}
+	s.pushedTxs[tx.TransactionID] = copyPushedTransaction(tx)
+	return nil
+}
+
+func (s *MemoryStore) ListPushedTransactionsByStatus(status string) ([]*PushedTransaction, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*PushedTransaction
+	for _, tx := range s.pushedTxs {
+		if tx.Status == status {
+			out = append(out, copyPushedTransaction(tx))
+		}
+	}
+	return out, nil
+}
+
+func (s *MemoryStore) CountPushedTransactionsByStatus(status string) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var n int64
+	for _, tx := range s.pushedTxs {
+		if tx.Status == status {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (s *MemoryStore) GetPushCheckpoint(key string) (*PushCheckpoint, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return copyPushCheckpoint(s.checkpoints[key]), nil
+}
+
+func (s *MemoryStore) SavePushCheckpoint(cp *PushCheckpoint) error {
+	if cp == nil || cp.Key == "" {
+		return errors.New("checkpoint key tidak boleh kosong")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.checkpoints == nil {
+		s.checkpoints = make(map[string]*PushCheckpoint)
+	}
+	s.checkpoints[cp.Key] = copyPushCheckpoint(cp)
+	return nil
+}
+
 // ---------- PostgresStore ----------
 
 // PostgresStore adalah store GORM + Postgres. Buka dengan
@@ -393,7 +516,7 @@ func OpenPostgres(dsn string) (*PostgresStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := db.AutoMigrate(&Reservation{}, &Claim{}, &User{}, &Session{}); err != nil {
+	if err := db.AutoMigrate(&Reservation{}, &Claim{}, &User{}, &Session{}, &PushedTransaction{}, &PushCheckpoint{}); err != nil {
 		return nil, err
 	}
 	return &PostgresStore{db: db}, nil
@@ -588,4 +711,60 @@ func (s *PostgresStore) DeleteSession(id string) error {
 
 func (s *PostgresStore) DeleteSessionsByUser(userID string) error {
 	return s.db.Delete(&Session{}, "user_id = ?", userID).Error
+}
+
+// ---------- Push notification (PostgresStore) ----------
+
+func (s *PostgresStore) GetPushedTransaction(txID string) (*PushedTransaction, error) {
+	var tx PushedTransaction
+	err := s.db.First(&tx, "transaction_id = ?", txID).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &tx, nil
+}
+
+func (s *PostgresStore) UpsertPushedTransaction(tx *PushedTransaction) error {
+	if tx == nil || tx.TransactionID == "" {
+		return errors.New("transaction_id tidak boleh kosong")
+	}
+	return s.db.Save(tx).Error
+}
+
+func (s *PostgresStore) ListPushedTransactionsByStatus(status string) ([]*PushedTransaction, error) {
+	var rows []*PushedTransaction
+	if err := s.db.Where("status = ?", status).Order("first_seen_at asc").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+func (s *PostgresStore) CountPushedTransactionsByStatus(status string) (int64, error) {
+	var n int64
+	if err := s.db.Model(&PushedTransaction{}).Where("status = ?", status).Count(&n).Error; err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func (s *PostgresStore) GetPushCheckpoint(key string) (*PushCheckpoint, error) {
+	var cp PushCheckpoint
+	err := s.db.First(&cp, "key = ?", key).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &cp, nil
+}
+
+func (s *PostgresStore) SavePushCheckpoint(cp *PushCheckpoint) error {
+	if cp == nil || cp.Key == "" {
+		return errors.New("checkpoint key tidak boleh kosong")
+	}
+	return s.db.Save(cp).Error
 }

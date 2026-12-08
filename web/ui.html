@@ -56,20 +56,40 @@
 </header>
 <main>
   <section class="card" id="status-card">
-    <h2>Status</h2>
+    <h2>Status &amp; Observabilitas Push</h2>
     <div class="grid">
       <div class="stat"><b id="st-status">-</b><span>Status service</span></div>
+      <div class="stat"><b id="st-push-status">-</b><span>Status sensor push</span></div>
+      <div class="stat"><b id="st-lag">-</b><span>Lag listing (detik)</span></div>
+      <div class="stat"><b id="st-queue">-</b><span>Antrean pending</span></div>
+      <div class="stat"><b id="st-backlog">-</b><span>Backlog manual (&gt;5m)</span></div>
       <div class="stat"><b id="st-claimed">-</b><span>Transaksi diklaim</span></div>
-      <div class="stat"><b id="st-audit">-</b><span>Entri audit</span></div>
     </div>
+    <p class="note">Poll terakhir sukses: <span id="st-poll-at">-</span> | Push terakhir sukses: <span id="st-push-at">-</span> | Entri audit: <span id="st-audit">-</span></p>
+    <p class="error" id="st-err" hidden></p>
     <p class="note" id="st-note"></p>
     <button id="btn-health" type="button">Muat ulang status</button>
   </section>
 
   <section class="card" id="config-card">
-    <h2>Konfigurasi (tampil saja, tidak bisa diubah dari UI)</h2>
+    <h2>Konfigurasi Runtime</h2>
     <pre id="config-pre">Memuat konfigurasi…</pre>
-    <p class="note">Hanya nilai aman yang ditampilkan. Token, isi sesi, nomor HP, OTP, merchant ID, QRIS, dan isi file .env tidak pernah ditampilkan di sini.</p>
+    <p class="note">Hanya nilai aman yang ditampilkan. Device token, isi sesi GoBiz, nomor HP, OTP, dan isi file .env tidak pernah ditampilkan di sini.</p>
+    <form id="config-form">
+      <h3>Ubah konfigurasi push (tanpa restart)</h3>
+      <label><input id="cfg-push-enabled" type="checkbox" style="width:auto;margin-right:8px;">Aktifkan sensor push QRIS</label>
+      <label for="cfg-push-base-url">Backend Base URL</label>
+      <input id="cfg-push-base-url" type="url" placeholder="http://localhost:8080">
+      <label for="cfg-push-device-token">Device Token baru (kosongkan bila tidak diganti)</label>
+      <input id="cfg-push-device-token" type="password" autocomplete="new-password" placeholder="tdt_...">
+      <label for="cfg-push-interval-ms">Interval polling (ms, min 1000)</label>
+      <input id="cfg-push-interval-ms" type="number" min="1000" step="100">
+      <label for="cfg-push-max-skew">Batas skew waktu (detik, min 30)</label>
+      <input id="cfg-push-max-skew" type="number" min="30" step="1">
+      <p><button id="btn-save-config" type="submit">Simpan konfigurasi runtime</button></p>
+    </form>
+    <p id="config-viewer-note" class="note" hidden>Anda login sebagai viewer — perubahan konfigurasi runtime hanya bisa dilakukan admin.</p>
+    <p id="cfg-msg"></p>
   </section>
 
   <section class="card" id="proposals-card">
@@ -112,21 +132,6 @@
       <thead><tr><th>Waktu</th><th>Order</th><th>Transaksi</th><th>Keputusan</th><th>Alasan</th></tr></thead>
       <tbody id="audit-body"><tr><td colspan="5">Belum ada data.</td></tr></tbody>
     </table></div>
-  </section>
-
-  <section class="card" id="mdr-card">
-    <h2>Uji MDR (dummy saja)</h2>
-    <p class="note">Hanya untuk uji di localhost. Ini reservasi total saja, bukan kredit dan bukan order nyata. Gunakan order_id dummy.</p>
-    <form id="mdr-form">
-      <label for="order-id">Order ID (dummy)</label>
-      <input id="order-id" name="order_id" type="text" value="ORDER-UI-DUMMY-001" required>
-      <label for="price">Harga paket (rupiah, integer)</label>
-      <input id="price" name="price" type="number" min="1" step="1" value="100000" required>
-      <button id="btn-reserve" type="submit">Hitung dan reserve total</button>
-      <p id="mdr-viewer-note" class="note" hidden>Anda login sebagai viewer — aksi reserve hanya bisa dilakukan admin.</p>
-    </form>
-    <p id="mdr-msg"></p>
-    <pre id="mdr-pre" hidden></pre>
   </section>
 </main>
 <div class="modal-backdrop" id="stepup-modal" hidden>
@@ -171,8 +176,8 @@
         "Login sebagai " + currentUser.username + " (" + currentUser.role + ")";
       document.getElementById("session-bar").hidden = false;
       if (currentUser.role !== "admin") {
-        document.getElementById("btn-reserve").hidden = true;
-        document.getElementById("mdr-viewer-note").hidden = false;
+        document.getElementById("config-form").hidden = true;
+        document.getElementById("config-viewer-note").hidden = false;
       }
       return true;
     } catch (e) {
@@ -203,12 +208,41 @@
       const res = await fetch("/health", { credentials: "same-origin" });
       if (res.status === 401) { goLogin(); return; }
       const data = await res.json();
-      document.getElementById("st-status").textContent = data.status || "-";
+      const stEl = document.getElementById("st-status");
+      stEl.textContent = data.status || "-";
+      stEl.className = data.healthy === false ? "error" : "ok";
+      document.getElementById("st-push-status").textContent = data.push_status || "-";
+      document.getElementById("st-lag").textContent = (data.listing_lag_seconds !== null && data.listing_lag_seconds !== undefined) ? data.listing_lag_seconds : "-";
+      document.getElementById("st-queue").textContent = data.pending_queue_count ?? "-";
+      document.getElementById("st-backlog").textContent = data.manual_backlog_count ?? "-";
       document.getElementById("st-claimed").textContent = data.claimed_count ?? "-";
+      document.getElementById("st-poll-at").textContent = data.last_poll_success_at || "-";
+      document.getElementById("st-push-at").textContent = data.last_push_success_at || "-";
       document.getElementById("st-audit").textContent = data.audit_count ?? "-";
+      const errEl = document.getElementById("st-err");
+      if (data.last_error_code) {
+        errEl.textContent = "Error terakhir: " + data.last_error_code;
+        errEl.hidden = false;
+      } else {
+        errEl.textContent = "";
+        errEl.hidden = true;
+      }
       document.getElementById("st-note").textContent = data.note || "";
     } catch (e) {
       document.getElementById("st-status").textContent = "gagal memuat";
+    }
+  }
+  function applyConfigToUI(data) {
+    document.getElementById("config-pre").textContent = JSON.stringify(data, null, 2);
+    document.getElementById("cfg-push-enabled").checked = Boolean(data.push_enabled);
+    if (data.push_base_url !== undefined) {
+      document.getElementById("cfg-push-base-url").value = data.push_base_url || "";
+    }
+    if (data.push_interval_ms !== undefined) {
+      document.getElementById("cfg-push-interval-ms").value = data.push_interval_ms;
+    }
+    if (data.push_max_skew_seconds !== undefined) {
+      document.getElementById("cfg-push-max-skew").value = data.push_max_skew_seconds;
     }
   }
   async function loadConfig() {
@@ -220,7 +254,7 @@
         return;
       }
       const data = await res.json();
-      document.getElementById("config-pre").textContent = JSON.stringify(data, null, 2);
+      applyConfigToUI(data);
     } catch (e) {
       document.getElementById("config-pre").textContent = "Gagal memuat konfigurasi.";
     }
@@ -314,13 +348,13 @@
   document.getElementById("btn-logout").addEventListener("click", logout);
   document.getElementById("btn-stepup-cancel").addEventListener("click", function () {
     closeStepUp();
-    const msg = document.getElementById("mdr-msg");
+    const msg = document.getElementById("cfg-msg");
     msg.textContent = "Aksi dibatalkan.";
     msg.className = "";
   });
   // Konfirmasi password (step-up): sukses -> simpan token di memori
-  // halaman saja, lalu ulangi reserve. Gagal 401 -> pesan generik,
-  // modal tetap terbuka untuk coba lagi.
+  // halaman saja, lalu ulangi simpan konfigurasi runtime. Gagal 401 ->
+  // pesan generik, modal tetap terbuka untuk coba lagi.
   document.getElementById("stepup-form").addEventListener("submit", async function (event) {
     event.preventDefault();
     const msg = document.getElementById("stepup-msg");
@@ -344,7 +378,7 @@
       if (res.ok && data.step_up_token) {
         stepUpToken = data.step_up_token;
         closeStepUp();
-        submitReserve();
+        submitRuntimeConfig();
         return;
       }
       if (res.status === 401) {
@@ -361,30 +395,33 @@
       btn.textContent = "Konfirmasi";
     }
   });
-  async function submitReserve() {
-    const msg = document.getElementById("mdr-msg");
-    const pre = document.getElementById("mdr-pre");
-    const btn = document.getElementById("btn-reserve");
+  async function submitRuntimeConfig() {
+    const msg = document.getElementById("cfg-msg");
+    const btn = document.getElementById("btn-save-config");
     if (currentUser && currentUser.role !== "admin") {
       msg.textContent = "Anda tidak punya akses untuk aksi ini. Peran viewer hanya bisa membaca dashboard.";
       msg.className = "error";
       return;
     }
-    msg.textContent = "Menghitung…";
+    msg.textContent = "Menyimpan konfigurasi…";
     msg.className = "";
-    pre.hidden = true;
     btn.disabled = true;
     try {
       const headers = { "content-type": "application/json" };
       if (stepUpToken) { headers["X-Step-Up-Token"] = stepUpToken; }
-      const res = await fetch("/ui/reserve", {
+      const payload = {
+        push_enabled: document.getElementById("cfg-push-enabled").checked,
+        push_base_url: document.getElementById("cfg-push-base-url").value,
+        push_interval_ms: Number(document.getElementById("cfg-push-interval-ms").value),
+        push_max_skew_seconds: Number(document.getElementById("cfg-push-max-skew").value),
+      };
+      const tok = document.getElementById("cfg-push-device-token").value;
+      if (tok) { payload.push_device_token = tok; }
+      const res = await fetch("/ui/config", {
         method: "POST",
         credentials: "same-origin",
         headers: headers,
-        body: JSON.stringify({
-          order_id: document.getElementById("order-id").value,
-          price: Number(document.getElementById("price").value),
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json().catch(function () { return {}; });
       if (res.status === 401 && data.error === "konfirmasi password diperlukan") {
@@ -399,24 +436,25 @@
         return;
       }
       if (!res.ok) {
-        msg.textContent = "Gagal: " + (data.error || "input-tidak-valid");
+        msg.textContent = "Gagal: " + (data.detail || data.error || "input-tidak-valid");
         msg.className = "error";
         return;
       }
-      msg.textContent = "Reservasi berhasil (uji saja, bukan kredit).";
+      document.getElementById("cfg-push-device-token").value = "";
+      applyConfigToUI(data);
+      msg.textContent = "Konfigurasi runtime tersimpan (aktif tanpa restart).";
       msg.className = "ok";
-      pre.textContent = JSON.stringify(data, null, 2);
-      pre.hidden = false;
+      loadHealth();
     } catch (e) {
-      msg.textContent = "Gagal menghitung reservasi.";
+      msg.textContent = "Gagal menyimpan konfigurasi.";
       msg.className = "error";
     } finally {
       btn.disabled = false;
     }
   }
-  document.getElementById("mdr-form").addEventListener("submit", function (event) {
+  document.getElementById("config-form").addEventListener("submit", function (event) {
     event.preventDefault();
-    submitReserve();
+    submitRuntimeConfig();
   });
   checkSession().then(function (ok) {
     if (!ok) { return; }

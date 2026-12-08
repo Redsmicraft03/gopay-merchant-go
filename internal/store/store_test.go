@@ -132,3 +132,55 @@ func TestMemoryStoreUserDanSession(t *testing.T) {
 		t.Fatalf("s-2 harus terhapus, dapat %+v", gone2)
 	}
 }
+
+func TestMemoryStorePushDedupeDanCheckpoint(t *testing.T) {
+	st := NewMemoryStore()
+	now := time.Now().UTC()
+	tx := &PushedTransaction{
+		TransactionID: "TX-PUSH-1",
+		Amount:        12876,
+		MutatedAt:     "2026-12-08T10:00:00+07:00",
+		Status:        "pending",
+		FirstSeenAt:   now,
+		UpdatedAt:     now,
+	}
+	if err := st.UpsertPushedTransaction(tx); err != nil {
+		t.Fatalf("UpsertPushedTransaction: %v", err)
+	}
+	got, err := st.GetPushedTransaction("TX-PUSH-1")
+	if err != nil || got == nil || got.Status != "pending" {
+		t.Fatalf("GetPushedTransaction = %+v err = %v", got, err)
+	}
+	if n, err := st.CountPushedTransactionsByStatus("pending"); err != nil || n != 1 {
+		t.Fatalf("Count pending = %d err = %v, mau 1", n, err)
+	}
+	list, err := st.ListPushedTransactionsByStatus("pending")
+	if err != nil || len(list) != 1 || list[0].TransactionID != "TX-PUSH-1" {
+		t.Fatalf("List pending = %+v err = %v", list, err)
+	}
+
+	pushedAt := now.Add(time.Second)
+	tx.Status = "pushed"
+	tx.HTTPStatus = 200
+	tx.PushedAt = &pushedAt
+	if err := st.UpsertPushedTransaction(tx); err != nil {
+		t.Fatalf("Upsert pushed: %v", err)
+	}
+	if n, _ := st.CountPushedTransactionsByStatus("pending"); n != 0 {
+		t.Fatalf("Count pending setelah pushed = %d, mau 0", n)
+	}
+
+	cp := &PushCheckpoint{
+		Key:              "gobiz_qris",
+		LastPolledAt:     now,
+		LastTransactedAt: "2026-12-08T10:00:00+07:00",
+		UpdatedAt:        now,
+	}
+	if err := st.SavePushCheckpoint(cp); err != nil {
+		t.Fatalf("SavePushCheckpoint: %v", err)
+	}
+	gotCP, err := st.GetPushCheckpoint("gobiz_qris")
+	if err != nil || gotCP == nil || gotCP.LastTransactedAt != "2026-12-08T10:00:00+07:00" {
+		t.Fatalf("GetPushCheckpoint = %+v err = %v", gotCP, err)
+	}
+}

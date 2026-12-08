@@ -83,6 +83,7 @@ import (
 	"os/exec"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -92,9 +93,8 @@ import (
 	"gopay-merchant-go/internal/config"
 	"gopay-merchant-go/internal/gobiz"
 	"gopay-merchant-go/internal/match"
-	"gopay-merchant-go/internal/mdr"
 	"gopay-merchant-go/internal/mock"
-	"gopay-merchant-go/internal/reserve"
+	"gopay-merchant-go/internal/push"
 	"gopay-merchant-go/internal/store"
 	"gopay-merchant-go/internal/types"
 )
@@ -140,8 +140,12 @@ type Server struct {
 	wireRunning bool
 	// wireWake: channel bangun loop wire internal, disetel cmd/server
 	// bila loop internal jalan. Nil = loop internal tidak jalan.
-	wireWake chan struct{}
+	wireWake   chan struct{}
+	pushWorker *push.Worker
 }
+
+// PushWorker mengembalikan worker push notification milik server.
+func (s *Server) PushWorker() *push.Worker { return s.pushWorker }
 
 // SetWireWake memasang channel bangun untuk loop wire internal.
 // Dipanggil cmd/server sebelum Listen; handler notify hanya jalan
@@ -164,6 +168,21 @@ func NewServer(cfg config.ServerConfig, st store.Store) *Server {
 		notified:      make(map[string]NotifiedOrder),
 		orderStatuses: make(map[string]OrderStatusRecord),
 	}
+	pushInterval := time.Duration(cfg.PushIntervalMs) * time.Millisecond
+	if pushInterval <= 0 {
+		pushInterval = push.DefaultInterval
+	}
+	maxSkew := cfg.PushMaxSkewSeconds
+	if maxSkew <= 0 {
+		maxSkew = push.DefaultMaxSkewSeconds
+	}
+	s.pushWorker = push.NewWorker(st, cfg.Source, cfg.DataDir, cfg.Gobiz, push.RuntimeConfig{
+		Enabled:        cfg.PushEnabled,
+		BaseURL:        cfg.PushBackendBaseURL,
+		DeviceToken:    cfg.PushDeviceToken,
+		Interval:       pushInterval,
+		MaxSkewSeconds: maxSkew,
+	})
 	s.auth = auth.NewService(st, auth.Config{
 		SessionTTL:   cfg.SessionTTL,
 		CookieSecure: cfg.SessionCookieSecure,
@@ -184,7 +203,7 @@ func NewServer(cfg config.ServerConfig, st store.Store) *Server {
 	app.Post("/auth/login", s.handleLogin)
 	app.Post("/auth/logout", s.handleLogout)
 	app.Get("/login", s.handleLoginPage)
-	app.Post("/mdr/reserve", s.handleReserve(true))
+	app.Post("/mdr/reserve", s.handleReserveDisabled)
 	app.Post("/inquiry", s.handleInquiry)
 	app.Get("/status", s.handleStatus)
 	app.Post("/notify-order", s.handleNotifyOrder)
@@ -201,14 +220,15 @@ func NewServer(cfg config.ServerConfig, st store.Store) *Server {
 	// Admin saja; action wajib step-up kecuali dari origin dashboard.
 	requireAdmin := s.auth.RequireRole("admin")
 	requireStepUp := s.auth.RequireStepUp
+	app.Post("/ui/config", requireAuth, requireAdmin, requireStepUp, s.handleUpdateUIConfig)
 	app.Post("/auth/users", requireAuth, requireAdmin, requireStepUp, s.handleCreateUser)
 	app.Get("/auth/users", requireAuth, requireAdmin, s.handleListUsers)
 	app.Post("/auth/users/:id/disable", requireAuth, requireAdmin, requireStepUp, s.handleDisableUser)
-	app.Post("/ui/reserve", requireAuth, requireAdmin, requireStepUp, s.handleReserve(false))
+	app.Post("/ui/reserve", requireAuth, requireAdmin, requireStepUp, s.handleReserveDisabled)
 	app.Use(func(c fiber.Ctx) error {
 		return c.Status(404).JSON(fiber.Map{
 			"error": "not-found",
-			"note":  "Endpoint yang tersedia: GET / (UI, wajib login), GET /login, GET /health, GET /proposals (wajib login), GET /audit (wajib login), GET /mutations, GET /ui/config (wajib login), GET /notified-orders (wajib login), POST /ui/reserve (admin + step-up), POST /mdr/reserve (token mesin), POST /inquiry (token mesin), GET /status (token mesin / sesi login), POST /notify-order (token push), POST /auth/login, POST /auth/logout, GET /auth/me (wajib login), POST /auth/confirm (wajib login), POST /auth/password (wajib login), GET /auth/users (admin), POST /auth/users (admin + step-up), POST /auth/users/:id/disable (admin + step-up).",
+			"note":  "Endpoint yang tersedia: GET / (UI, wajib login), GET /login, GET /health, GET /proposals (wajib login), GET /audit (wajib login), GET /mutations, GET /ui/config (wajib login), POST /ui/config (admin + step-up), GET /notified-orders (wajib login), POST /inquiry (token mesin), GET /status (token mesin / sesi login), POST /notify-order (token push), POST /auth/login, POST /auth/logout, GET /auth/me (wajib login), POST /auth/confirm (wajib login), POST /auth/password (wajib login), GET /auth/users (admin), POST /auth/users (admin + step-up), POST /auth/users/:id/disable (admin + step-up).",
 		})
 	})
 	s.app = app
@@ -457,11 +477,32 @@ func (s *Server) RunCycle(ctx context.Context) cycleOutcome {
 }
 
 func (s *Server) handleHealth(c fiber.Ctx) error {
+	h := s.pushWorker.Health()
+	status := "ok"
+	if !h.Healthy {
+		if h.PushStatus == push.WorkerStatusGobizSessionError || h.PushStatus == push.WorkerStatusUnauthorized {
+			status = "error"
+		} else {
+			status = "degraded"
+		}
+	}
 	return c.JSON(fiber.Map{
-		"status": "ok", "service": ServiceName, "version": Version,
-		"port": s.cfg.Port, "claimed_count": len(s.claimedList()),
-		"audit_count": len(s.auditSnapshot()),
-		"note":        "Poller hanya mengusulkan; tidak mengubah saldo/status order.",
+		"status":               status,
+		"healthy":              h.Healthy,
+		"service":              ServiceName,
+		"version":              Version,
+		"port":                 s.cfg.Port,
+		"claimed_count":        len(s.claimedList()),
+		"audit_count":          len(s.auditSnapshot()),
+		"push_enabled":         h.PushEnabled,
+		"push_status":          h.PushStatus,
+		"last_poll_success_at": h.LastPollSuccessAt,
+		"last_push_success_at": h.LastPushSuccessAt,
+		"pending_queue_count":  h.PendingQueueCount,
+		"manual_backlog_count": h.ManualBacklogCount,
+		"listing_lag_seconds":  h.ListingLagSeconds,
+		"last_error_code":      h.LastErrorCode,
+		"note":                 "Sensor GoBiz + pengirim mutasi QRIS (push-only); tidak mengubah saldo.",
 	})
 }
 
@@ -527,6 +568,20 @@ func mutasiDariRaw(raw any) (types.Mutasi, bool) {
 // Query: start_time, end_time (RFC3339, opsional). Di mode gobiz,
 // rentang diteruskan ke GoBiz; di mode mock, rentang difilter lokal.
 func (s *Server) handleMutations(c fiber.Ctx) error {
+	if s.cfg.MutationsRequireAuth {
+		// B8: auth mesin (Bearer POLLER_INTERNAL_TOKEN) atau sesi login dashboard.
+		authorized := false
+		if authHeader := strings.TrimSpace(c.Get("Authorization")); authHeader != "" {
+			if s.cfg.PollerInternalToken != "" && authHeader == "Bearer "+s.cfg.PollerInternalToken {
+				authorized = true
+			}
+		} else if _, _, err := s.auth.ValidateSession(c.Cookies(auth.CookieName)); err == nil {
+			authorized = true
+		}
+		if !authorized {
+			return c.Status(401).JSON(fiber.Map{"error": "unauthorized"})
+		}
+	}
 	startRaw := c.Query("start_time")
 	endRaw := c.Query("end_time")
 	start, err := parseWaktuMutasi(startRaw)
@@ -632,91 +687,53 @@ func (s *Server) handleUI(c fiber.Ctx) error {
 	return c.Send(html)
 }
 
-func (s *Server) handleUIConfig(c fiber.Ctx) error {
-	return c.JSON(fiber.Map{
+func (s *Server) uiConfigPayload() fiber.Map {
+	pub := s.pushWorker.GetPublicConfig()
+	return fiber.Map{
 		"source": func() string {
 			if s.cfg.Source == "" {
 				return "mock"
 			}
 			return s.cfg.Source
 		}(),
-		"port":                s.cfg.Port,
-		"poll_interval_ms":    s.cfg.PollIntervalMs,
-		"poll_enabled":        s.cfg.PollEnabled,
-		"mdr_duration_ms":     s.cfg.MDRDurationMs,
-		"unique_code_min":     mdr.UniqueCodeMin,
-		"unique_code_max":     mdr.UniqueCodeMax,
-		"db_configured":       s.cfg.DatabaseURL != "",
-		"session_file_exists": config.SessionFileExists(s.cfg.Gobiz),
-		"note":                "Hanya nilai aman. Konfigurasi tidak bisa diubah dari UI di versi ini.",
-	})
-}
-
-type reserveBody struct {
-	OrderID string `json:"order_id"`
-	Price   int64  `json:"price"`
-}
-
-func (s *Server) handleReserve(requireToken bool) fiber.Handler {
-	return func(c fiber.Ctx) error {
-		if requireToken {
-			token := s.cfg.PollerInternalToken
-			if token == "" {
-				return c.Status(500).JSON(fiber.Map{
-					"error":  "konfigurasi-tidak-valid",
-					"detail": "POLLER_INTERNAL_TOKEN belum di-set; endpoint MDR tidak aktif.",
-				})
-			}
-			if c.Get("Authorization") != "Bearer "+token {
-				return c.Status(401).JSON(fiber.Map{
-					"error": "unauthorized", "detail": "Token internal tidak valid.",
-				})
-			}
-		}
-		var body reserveBody
-		if err := c.Bind().JSON(&body); err != nil {
-			return c.Status(400).JSON(fiber.Map{
-				"error": "input-tidak-valid", "detail": "Body harus JSON.",
-			})
-		}
-		if body.OrderID == "" || body.Price <= 0 {
-			return c.Status(400).JSON(fiber.Map{
-				"error":  "input-tidak-valid",
-				"detail": "order_id string non-kosong dan price integer positif wajib.",
-			})
-		}
-		if s.store == nil {
-			return c.Status(500).JSON(fiber.Map{
-				"error": "konfigurasi-tidak-valid", "detail": "Store belum dibuka.",
-			})
-		}
-		r, err := reserve.ReserveTotal(s.store, reserve.Options{
-			OrderID: body.OrderID, Price: body.Price,
-			Duration: time.Duration(s.cfg.MDRDurationMs) * time.Millisecond,
-		})
-		if err != nil {
-			var kembar *mdr.TotalKembarManualError
-			if errors.As(err, &kembar) {
-				return c.Status(409).JSON(fiber.Map{
-					"error": "total-kembar-manual", "detail": err.Error(),
-				})
-			}
-			return c.Status(400).JSON(fiber.Map{
-				"error": "input-tidak-valid", "detail": "Gagal reservasi.",
-			})
-		}
-		return c.JSON(fiber.Map{
-			"order_id": r.OrderID, "price": r.Price, "fee": r.Fee,
-			"unique_code": r.UniqueCode, "total": r.Total,
-			"total_reserved": r.TotalReserved, "expires_at": r.ExpiresAt,
-			"created_at": r.CreatedAt,
-			"breakdown": fiber.Map{
-				"price": r.Price, "fee": r.Fee,
-				"unique_code": r.UniqueCode, "total": r.Total,
-			},
-			"note": "Reservasi uji saja, bukan kredit. Saldo tidak berubah sampai admin mengonfirmasi.",
-		})
+		"port":                   s.cfg.Port,
+		"poll_interval_ms":       s.cfg.PollIntervalMs,
+		"poll_enabled":           s.cfg.PollEnabled,
+		"db_configured":          s.cfg.DatabaseURL != "",
+		"session_file_exists":    config.SessionFileExists(s.cfg.Gobiz),
+		"mutations_require_auth": s.cfg.MutationsRequireAuth,
+		"push_enabled":           pub.Enabled,
+		"push_base_url":          pub.BaseURL,
+		"push_token_configured":  pub.DeviceTokenPresent,
+		"push_interval_ms":       pub.IntervalMs,
+		"push_max_skew_seconds":  pub.MaxSkewSeconds,
+		"note":                   "Hanya nilai aman (tanpa device token / sesi GoBiz). Config push bisa diubah runtime via POST /ui/config.",
 	}
+}
+
+func (s *Server) handleUIConfig(c fiber.Ctx) error {
+	return c.JSON(s.uiConfigPayload())
+}
+
+// handleUpdateUIConfig memperbarui konfigurasi runtime sensor push tanpa
+// restart server (A2). Wajib sesi admin + step-up (kecuali dari origin dashboard).
+func (s *Server) handleUpdateUIConfig(c fiber.Ctx) error {
+	var upd push.RuntimeConfigUpdate
+	if err := c.Bind().JSON(&upd); err != nil {
+		return c.Status(400).JSON(fiber.Map{"error": "input-tidak-valid", "detail": "Body harus JSON."})
+	}
+	if _, err := s.pushWorker.UpdateConfig(upd); err != nil {
+		return c.Status(400).JSON(fiber.Map{"error": "input-tidak-valid", "detail": err.Error()})
+	}
+	return c.JSON(s.uiConfigPayload())
+}
+
+// handleReserveDisabled menonaktifkan /mdr/reserve dan /ui/reserve (C12).
+func (s *Server) handleReserveDisabled(c fiber.Ctx) error {
+	return c.Status(410).JSON(fiber.Map{
+		"error":  "endpoint-dinonaktifkan",
+		"detail": "Reservasi kode unik di poller dinonaktifkan; alokasi kode unik milik backend.",
+	})
 }
 
 // ---------- Push notifikasi order dari backend (2026-10-29) ----------
@@ -852,6 +869,10 @@ func (s *Server) handleNotifyOrder(c fiber.Ctx) error {
 	s.mu.Unlock()
 	s.recordNotifiedPending(notifiedOrder)
 	triggered := s.triggerWire()
+	if s.pushWorker != nil {
+		s.pushWorker.Wake()
+		triggered = true
+	}
 	return c.JSON(fiber.Map{
 		"ok": true, "order_id": body.OrderID, "triggered": triggered,
 		"note": "Notifikasi dicatat. Settlement tetap lewat wire loop (internal proses ini bila jalan, bila tidak lewat subprocess fallback).",

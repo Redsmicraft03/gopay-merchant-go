@@ -48,6 +48,15 @@ type ServerConfig struct {
 	// Kosong -> endpoint mati 500 (pola yang sama dengan
 	// POLLER_INTERNAL_TOKEN).
 	NotifyPushToken string
+	// --- Push notification (docs/contracts/payment-notification.md A2, B8) ---
+	// ASUMSI (payment-notification §11.1, belum dikunci lead): nama env
+	// runtime config untuk sensor push.
+	PushEnabled          bool
+	PushBackendBaseURL   string
+	PushDeviceToken      string
+	PushIntervalMs       int64
+	PushMaxSkewSeconds   int64
+	MutationsRequireAuth bool
 }
 
 func envOr(key, def string) string {
@@ -97,10 +106,16 @@ func LoadServerConfig() ServerConfig {
 		DatabaseURL:         os.Getenv("DATABASE_URL"),
 		UIPath:              envOr("UI_PATH", "web/ui.html"),
 		// ASUMSI (Q2, belum dikunci lead): sesi 12 jam.
-		SessionTTL:          envDuration("SESSION_TTL", 12*time.Hour),
-		SessionCookieSecure: strings.TrimSpace(os.Getenv("SESSION_COOKIE_SECURE")) == "true",
-		AppURL:              envOr("APP_URL", "http://127.0.0.1:3101"),
-		NotifyPushToken:     os.Getenv("NOTIFY_PUSH_TOKEN"),
+		SessionTTL:           envDuration("SESSION_TTL", 12*time.Hour),
+		SessionCookieSecure:  strings.TrimSpace(os.Getenv("SESSION_COOKIE_SECURE")) == "true",
+		AppURL:               envOr("APP_URL", "http://127.0.0.1:3101"),
+		NotifyPushToken:      os.Getenv("NOTIFY_PUSH_TOKEN"),
+		PushEnabled:          strings.TrimSpace(os.Getenv("PUSH_ENABLED")) == "true",
+		PushBackendBaseURL:   envOr("PUSH_BACKEND_BASE_URL", envOr("BACKEND_BASE_URL", "http://localhost:8080")),
+		PushDeviceToken:      strings.TrimSpace(os.Getenv("PUSH_DEVICE_TOKEN")),
+		PushIntervalMs:       envInt("PUSH_INTERVAL_MS", 3000),
+		PushMaxSkewSeconds:   envInt("PUSH_MAX_SKEW_SECONDS", 300),
+		MutationsRequireAuth: strings.TrimSpace(os.Getenv("MUTATIONS_REQUIRE_AUTH")) == "true",
 	}
 }
 

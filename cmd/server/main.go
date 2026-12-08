@@ -40,15 +40,12 @@ import (
 	"log"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 
 	"github.com/joho/godotenv"
 
 	"gopay-merchant-go/internal/config"
-	"gopay-merchant-go/internal/gobiz"
 	"gopay-merchant-go/internal/server"
-	"gopay-merchant-go/internal/wire"
 )
 
 func main() {
@@ -75,24 +72,16 @@ func main() {
 		log.Print("[poller] Loop proposal MATI (default). Set POLL_ENABLED=true untuk mengaktifkan. (Ini BUKAN wire loop — lihat baris wire loop di bawah.)")
 	}
 
-	// Wire loop internal: 1 proses dengan server. Channel bangun
-	// dipakai server saat menerima push /notify-order.
-	wireWake := make(chan struct{}, 1)
-	if token := strings.TrimSpace(os.Getenv("BRIDGE_INTERNAL_TOKEN")); token != "" {
-		srv.SetWireWake(wireWake)
-		baseMs := wire.ParseIntervalMs(os.Getenv("WIRE_POLL_INTERVAL_MS"), wire.DefaultWireIntervalMs)
-		maxIdleMs := wire.ParseIntervalMs(os.Getenv("WIRE_MAX_IDLE_MS"), wire.DefaultWireMaxIdleMs)
-		baseURL := os.Getenv("BACKEND_BASE_URL")
-		if strings.TrimSpace(baseURL) == "" {
-			baseURL = "http://localhost:8080"
-		}
-		go wire.RunLoop(ctx, wire.LoopInput{
-			BackendBaseURL: baseURL, Token: token, GobizConfig: gobiz.ConfigFromEnv(),
-			BaseMs: baseMs, MaxIdleMs: maxIdleMs, Wake: wireWake,
-		})
-		log.Printf("[poller] Wire loop AKTIF di proses ini (interval %d ms). Server + wire = 1 proses.", baseMs)
+	// A1 + A6: wire loop lama (pending-orders/settlements) dinonaktifkan.
+	// Aplikasi berjalan dalam mode sensor GoBiz + push notification QRIS
+	// ke POST /api/payment/notification. Config bisa diubah runtime via
+	// POST /ui/config tanpa restart.
+	log.Print("[poller] Wire loop lama (pending-orders/settlements) DINONAKTIFKAN (mode push-only).")
+	srv.PushWorker().Start(ctx)
+	if cfg.PushEnabled {
+		log.Printf("[push] Push worker AKTIF (interval %d ms, max skew %d s).", cfg.PushIntervalMs, cfg.PushMaxSkewSeconds)
 	} else {
-		log.Print("[poller] Wire loop MATI: BRIDGE_INTERNAL_TOKEN kosong. Server tetap jalan, tapi settlement otomatis tidak jalan. Isi token itu di .env, lalu restart server.")
+		log.Print("[push] Push worker STANDBY (PUSH_ENABLED=false; aktifkan runtime lewat POST /ui/config tanpa restart).")
 	}
 
 	go func() {
@@ -101,7 +90,7 @@ func main() {
 	}()
 
 	log.Printf("[poller] %s v%s berjalan di http://%s", server.ServiceName, server.Version, srv.ListenAddr())
-	log.Print("[poller] GET / (UI) | GET /health | GET /proposals | GET /audit | GET /mutations (riwayat baca saja) | GET /ui/config | POST /ui/reserve — tidak ada endpoint ubah saldo/status.")
+	log.Print("[poller] GET / (UI) | GET /health | GET /proposals | GET /audit | GET /mutations | GET/POST /ui/config | POST /inquiry | GET /status — mode sensor QRIS push-only.")
 	if err := srv.App().Listen(srv.ListenAddr()); err != nil {
 		fmt.Fprintf(os.Stderr, "server: %s\n", err)
 		os.Exit(1)

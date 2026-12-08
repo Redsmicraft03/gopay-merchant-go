@@ -10,7 +10,6 @@ import (
 	"gopay-merchant-go/internal/auth"
 	"gopay-merchant-go/internal/gobiz"
 	"gopay-merchant-go/internal/match"
-	"gopay-merchant-go/internal/mdr"
 	"gopay-merchant-go/internal/mock"
 	"gopay-merchant-go/internal/types"
 )
@@ -174,28 +173,24 @@ func (s *Server) handleInquiry(c fiber.Ctx) error {
 	if strings.TrimSpace(body.OrderID) == "" {
 		return c.Status(400).JSON(fiber.Map{"error": "input-tidak-valid", "detail": "order_id wajib diisi."})
 	}
-	if body.TotalSnapshot == nil || body.Price == nil || body.Fee == nil || body.MDR == nil {
+	if body.TotalSnapshot == nil {
 		return c.Status(400).JSON(fiber.Map{
 			"error":  "input-tidak-valid",
-			"detail": "total_snapshot, price, fee, dan mdr wajib diisi (angka unik harus dari backend).",
+			"detail": "total_snapshot wajib diisi.",
 		})
 	}
-	if *body.TotalSnapshot < 0 || *body.Price < 0 || *body.Fee < 0 {
+	if *body.TotalSnapshot < 0 {
 		return c.Status(400).JSON(fiber.Map{
 			"error":  "input-tidak-valid",
-			"detail": "total_snapshot, price, dan fee tidak boleh negatif.",
+			"detail": "total_snapshot tidak boleh negatif.",
 		})
 	}
-	if *body.MDR < int64(mdr.UniqueCodeMin) || *body.MDR > int64(mdr.UniqueCodeMax) {
+	// A3: nominal diperlakukan opaque; price/fee/mdr opsional dan tidak
+	// divalidasi ulang terhadap rentang 199..1999 atau rumus turunan.
+	if (body.Price != nil && *body.Price < 0) || (body.Fee != nil && *body.Fee < 0) || (body.MDR != nil && *body.MDR < 0) {
 		return c.Status(400).JSON(fiber.Map{
 			"error":  "input-tidak-valid",
-			"detail": "mdr wajib berada di rentang 199 sampai 1999.",
-		})
-	}
-	if *body.TotalSnapshot != *body.Price+*body.Fee+*body.MDR {
-		return c.Status(400).JSON(fiber.Map{
-			"error":  "input-tidak-valid",
-			"detail": "total_snapshot harus = price + fee + mdr.",
+			"detail": "price, fee, dan mdr (bila dikirim) tidak boleh negatif.",
 		})
 	}
 	if body.Status != "PENDING" {
@@ -264,9 +259,6 @@ func (s *Server) handleInquiry(c fiber.Ctx) error {
 		ExpiryAt:      body.ExpiryAt,
 		GraceEndAt:    body.GraceEndAt,
 		Status:        body.Status,
-		Price:         body.Price,
-		Fee:           body.Fee,
-		MDR:           body.MDR,
 	}
 
 	s.mu.Lock()

@@ -69,22 +69,38 @@ func TestInquirySinkronMockDanValidasi(t *testing.T) {
 
 	authHdr := map[string]string{"Content-Type": "application/json", "Authorization": "Bearer TOKEN-INTERNAL-TEST"}
 
-	// Validasi input wajib (termasuk mdr wajib dari backend dan rentang 199-1999) -> 400.
+	// DIPERBARUI (kontrak docs/contracts/payment-notification.md A3):
+	// nominal diperlakukan opaque; wajib hanya order_id, total_snapshot,
+	// status PENDING, dan timestamp. price/fee/mdr opsional dan tidak
+	// divalidasi rentang 199..1999 atau rumus turunan.
 	badPayloads := []string{
-		`{"order_id":"","total_snapshot":12876,"price":12000,"fee":0,"mdr":876,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`,
-		`{"order_id":"ORD-NOMDR","total_snapshot":12876,"price":12000,"fee":0,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`,
-		`{"order_id":"ORD-NOPRICE","total_snapshot":12876,"fee":0,"mdr":876,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`,
-		`{"order_id":"ORD-MDRLOW","total_snapshot":12100,"price":12000,"fee":0,"mdr":100,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`,
-		`{"order_id":"ORD-MDRHIGH","total_snapshot":14000,"price":12000,"fee":0,"mdr":2000,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`,
-		`{"order_id":"ORD-MISMATCH","total_snapshot":12999,"price":12000,"fee":0,"mdr":876,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`,
-		`{"order_id":"ORD-PAID","total_snapshot":12876,"price":12000,"fee":0,"mdr":876,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PAID"}`,
-		`{"order_id":"ORD-BADTIME","total_snapshot":12876,"price":12000,"fee":0,"mdr":876,"created_at":"bukan-waktu","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`,
+		`{"order_id":"","total_snapshot":12876,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`,
+		`{"order_id":"ORD-NOTOTAL","created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`,
+		`{"order_id":"ORD-NEGTOTAL","total_snapshot":-1,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`,
+		`{"order_id":"ORD-NEGMDR","total_snapshot":12876,"mdr":-5,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`,
+		`{"order_id":"ORD-PAID","total_snapshot":12876,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PAID"}`,
+		`{"order_id":"ORD-BADTIME","total_snapshot":12876,"created_at":"bukan-waktu","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`,
 	}
 	for i, p := range badPayloads {
 		status, body := doRequest(t, srv, http.MethodPost, "/inquiry", []byte(p), authHdr)
 		if status != 400 {
 			t.Fatalf("kasus invalid %d = %d %s, mau 400", i, status, body)
 		}
+	}
+
+	// Opaque match: tanpa price/fee/mdr maupun dengan mdr di luar 199..1999 tetap lolos.
+	opaqueBody := []byte(`{
+		"order_id":"ORD-OPAQUE-99",
+		"total_snapshot":12876,
+		"mdr":99,
+		"created_at":"2026-10-29T10:00:00Z",
+		"expiry_at":"2026-10-29T11:00:00Z",
+		"grace_end_at":"2026-10-29T11:15:00Z",
+		"status":"PENDING"
+	}`)
+	status, bodyOpaque := doRequest(t, srv, http.MethodPost, "/inquiry", opaqueBody, authHdr)
+	if status != 200 || !strings.Contains(string(bodyOpaque), `"matched":true`) {
+		t.Fatalf("inquiry opaque = %d %s, mau 200 matched true", status, bodyOpaque)
 	}
 
 	// Match sukses memakai angka contoh PRD §5.
@@ -96,7 +112,7 @@ func TestInquirySinkronMockDanValidasi(t *testing.T) {
 	if err := json.Unmarshal(body, &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp["matched"] != true || resp["transaction_id"] != "01a1867d-b620-7000-838c-b6c85363a165" || resp["amount"] != float64(12876) || resp["mdr_cocok"] != true || resp["reason"] != "nominal-persis" || resp["checked_at"] == "" {
+	if resp["matched"] != true || resp["transaction_id"] != "01a1867d-b620-7000-838c-b6c85363a165" || resp["amount"] != float64(12876) || resp["reason"] != "nominal-persis" || resp["checked_at"] == "" {
 		t.Fatalf("inquiry match body = %+v", resp)
 	}
 
@@ -285,11 +301,11 @@ func TestRotasiTokenMesinDanPasswordHTTP(t *testing.T) {
 	if status, _ := doRequest(t, srv2, http.MethodGet, "/status?order_id=X", nil, map[string]string{"Authorization": "Bearer TOKEN-LAMA"}); status != 401 {
 		t.Fatalf("setelah rotasi dengan TOKEN-LAMA = %d, mau 401", status)
 	}
-	if status, _ := doRequest(t, srv2, http.MethodPost, "/mdr/reserve", []byte(`{"order_id":"O1","price":1000}`), map[string]string{"Content-Type": "application/json", "Authorization": "Bearer TOKEN-LAMA"}); status != 401 {
-		t.Fatalf("mdr/reserve TOKEN-LAMA setelah rotasi = %d, mau 401", status)
+	if status, _ := doRequest(t, srv2, http.MethodPost, "/inquiry", []byte(`{"order_id":"O1","total_snapshot":12876,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`), map[string]string{"Content-Type": "application/json", "Authorization": "Bearer TOKEN-LAMA"}); status != 401 {
+		t.Fatalf("inquiry TOKEN-LAMA setelah rotasi = %d, mau 401", status)
 	}
-	if status, _ := doRequest(t, srv2, http.MethodPost, "/mdr/reserve", []byte(`{"order_id":"O1","price":1000}`), map[string]string{"Content-Type": "application/json", "Authorization": "Bearer TOKEN-BARU"}); status != 200 {
-		t.Fatalf("mdr/reserve TOKEN-BARU setelah rotasi = %d, mau 200", status)
+	if status, _ := doRequest(t, srv2, http.MethodPost, "/inquiry", []byte(`{"order_id":"O1","total_snapshot":12876,"created_at":"2026-10-29T10:00:00Z","expiry_at":"2026-10-29T11:00:00Z","grace_end_at":"2026-10-29T11:15:00Z","status":"PENDING"}`), map[string]string{"Content-Type": "application/json", "Authorization": "Bearer TOKEN-BARU"}); status != 200 {
+		t.Fatalf("inquiry TOKEN-BARU setelah rotasi = %d, mau 200", status)
 	}
 
 	// 2. Rotasi NOTIFY_PUSH_TOKEN: token lama ditolak 401, token baru 200.
@@ -392,10 +408,105 @@ func TestAntiBocorTokenDanSesiDiResponseDanLog(t *testing.T) {
 		"REFRESH-SECRET-TOKEN",
 		"TOKEN-INTERNAL-TEST",
 		"TOKEN-PUSH-TEST",
+		"tdt_RAHASIA_TEST",
 		string(testSessionKeyBytes),
 	} {
 		if strings.Contains(combined, secret) {
 			t.Fatalf("secret %q bocor ke response atau log!", secret)
 		}
+	}
+}
+
+func TestRuntimeConfigPOSTTanpaRestart(t *testing.T) {
+	srv := NewServer(testConfig(t, writeInquiryDummyData(t)), store.NewMemoryStore())
+	seedAdmin(t, srv)
+	cookie := loginCookie(t, srv, "admin", "password123")
+
+	// URL tidak valid -> 400.
+	status, _ := doRequest(t, srv, http.MethodPost, "/ui/config",
+		[]byte(`{"push_base_url":"ftp://salah"}`),
+		map[string]string{"Content-Type": "application/json", "Cookie": cookie, "Origin": "http://127.0.0.1:3101"})
+	if status != 400 {
+		t.Fatalf("POST /ui/config URL salah = %d, mau 400", status)
+	}
+
+	// Update runtime config -> 200 tanpa token bocor di response.
+	status, body := doRequest(t, srv, http.MethodPost, "/ui/config",
+		[]byte(`{"push_enabled":true,"push_base_url":"http://127.0.0.1:9090","push_device_token":"tdt_BARU_LIVE","push_interval_ms":4500,"push_max_skew_seconds":600}`),
+		map[string]string{"Content-Type": "application/json", "Cookie": cookie, "Origin": "http://127.0.0.1:3101"})
+	if status != 200 {
+		t.Fatalf("POST /ui/config valid = %d %s", status, body)
+	}
+	if strings.Contains(string(body), "tdt_BARU_LIVE") {
+		t.Fatalf("POST /ui/config membocorkan device token: %s", body)
+	}
+	var parsed map[string]any
+	_ = json.Unmarshal(body, &parsed)
+	if parsed["push_enabled"] != true || parsed["push_base_url"] != "http://127.0.0.1:9090" || parsed["push_interval_ms"] != float64(4500) || parsed["push_max_skew_seconds"] != float64(600) || parsed["push_token_configured"] != true {
+		t.Fatalf("config baru tidak tercermin: %+v", parsed)
+	}
+}
+
+func TestHealthObservabilitasDanGobizExpired(t *testing.T) {
+	gobizSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer gobizSrv.Close()
+
+	sesiPath := filepath.Join(t.TempDir(), ".gobiz-session.json")
+	if err := gobiz.SaveSessionWithKey(sesiPath, &gobiz.Session{
+		AccessToken: "ACCESS-SECRET-TOKEN", RefreshToken: "REFRESH-SECRET-TOKEN",
+		ExpiresAt: "2099-01-01T00:00:00Z", MerchantID: "MERCHANT-1",
+	}, testSessionKeyBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := testConfig(t, writeInquiryDummyData(t))
+	cfg.Source = "gobiz"
+	cfg.Gobiz.BaseURL = gobizSrv.URL
+	cfg.Gobiz.SessionFile = sesiPath
+	cfg.Gobiz.EnforceAllowlist = true
+	cfg.PushEnabled = true
+	srv := NewServer(cfg, store.NewMemoryStore())
+
+	srv.PushWorker().RunCycle(t.Context())
+	status, body := doRequest(t, srv, http.MethodGet, "/health", nil, nil)
+	if status != 200 {
+		t.Fatalf("health = %d %s", status, body)
+	}
+	var parsed map[string]any
+	_ = json.Unmarshal(body, &parsed)
+	if parsed["healthy"] != false || parsed["status"] != "error" || parsed["push_status"] != "gobiz_session_error" {
+		t.Fatalf("health gobiz expired = %+v, mau healthy=false status=error push_status=gobiz_session_error", parsed)
+	}
+	for _, key := range []string{"last_poll_success_at", "last_push_success_at", "pending_queue_count", "manual_backlog_count", "listing_lag_seconds"} {
+		if _, exists := parsed[key]; !exists {
+			t.Fatalf("field observabilitas %q hilang dari /health", key)
+		}
+	}
+}
+
+func TestMutationsAuthMesinOpsionalB8(t *testing.T) {
+	cfg := testConfig(t, writeInquiryDummyData(t))
+	cfg.MutationsRequireAuth = true
+	srv := NewServer(cfg, store.NewMemoryStore())
+
+	// Tanpa auth -> 401.
+	if status, _ := doRequest(t, srv, http.MethodGet, "/mutations", nil, nil); status != 401 {
+		t.Fatalf("mutations tanpa auth (B8 aktif) = %d, mau 401", status)
+	}
+	// Token mesin salah -> 401.
+	if status, _ := doRequest(t, srv, http.MethodGet, "/mutations", nil, map[string]string{"Authorization": "Bearer SALAH"}); status != 401 {
+		t.Fatalf("mutations token salah = %d, mau 401", status)
+	}
+	// Token mesin benar -> 200.
+	if status, _ := doRequest(t, srv, http.MethodGet, "/mutations", nil, map[string]string{"Authorization": "Bearer TOKEN-INTERNAL-TEST"}); status != 200 {
+		t.Fatalf("mutations token benar = %d, mau 200", status)
+	}
+	// Sesi login -> 200.
+	seedViewer(t, srv)
+	cookie := loginCookie(t, srv, "viewer1", "password123")
+	if status, _ := doRequest(t, srv, http.MethodGet, "/mutations", nil, map[string]string{"Cookie": cookie}); status != 200 {
+		t.Fatalf("mutations sesi viewer = %d, mau 200", status)
 	}
 }

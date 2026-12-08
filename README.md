@@ -1,17 +1,18 @@
 # gopay-merchant-go
 
-Robot pengecek pembayaran GoBiz + penghubung settlement untuk
+Sensor pembayaran GoBiz + pengirim mutasi QRIS (**push-only**) untuk
 backend apa pun. Aplikasi **independen** — bukan bagian dari produk
 atau tim mana pun; siapa pun bisa memakai dengan backend sendiri.
-Satu perintah menjalankan semuanya: server poller, pencocokan
-pembayaran, dan wire settlement — dalam **satu proses**.
+Satu perintah menjalankan server dashboard, sensor GoBiz, dan pengirim
+mutasi QRIS ke `POST /api/payment/notification` — dalam **satu proses**.
 
 Cara kerja singkat: pelanggan membayar order lewat QRIS GoPay
-→ robot ini mengecek mutasi GoBiz → kalau nominalnya cocok persis
-dengan total order (harga + kode unik MDR + fee), robot mengusulkan
-settlement ke backend → backend mengkredit saldo pengguna.
-Robot ini **tidak pernah** mengkredit saldo sendiri dan **tidak
-pernah** mengakses database backend langsung.
+→ sensor mengecek mutasi QRIS GoBiz berkala → setiap transaksi QRIS baru
+dalam batas skew waktu dikirim ke backend (`POST /api/payment/notification`)
+dengan dedupe durable per `transaction_id` → backend mencocokkan nominal
+penuh dan mengkredit saldo pengguna.
+Robot ini **tidak pernah** mengkredit saldo sendiri, **tidak pernah**
+mengakses database backend langsung, dan **tidak** membuat kode unik.
 
 > **Peringatan jujur:** koneksi GoBiz di sini **meniru dashboard web
 > GoBiz, bukan API partner resmi** Meta/GoBiz. Pakai akun merchant
@@ -49,13 +50,18 @@ Yang wajib diisi di `.env` (nilai lain boleh default dulu):
 
 | Variabel | Untuk apa |
 |---|---|
-| `BRIDGE_INTERNAL_TOKEN` | Token internal backend (wire + settlement). Tanpa ini wire loop tidak jalan. |
+| `PUSH_ENABLED` | `true` untuk mengaktifkan loop sensor push QRIS (bisa diubah runtime via `POST /ui/config`). |
+| `PUSH_BACKEND_BASE_URL` | Alamat backend tujuan `POST /api/payment/notification` (bisa diubah runtime). |
+| `PUSH_DEVICE_TOKEN` | Device token `tdt_...` untuk `POST /api/payment/notification` (bisa diubah runtime tanpa restart). |
+| `PUSH_INTERVAL_MS` | Interval polling sensor push dalam ms (default `3000`; min `1000`). |
+| `PUSH_MAX_SKEW_SECONDS` | Batas skew waktu transaksi ke backend dalam detik (default `300`; min `30`). |
+| `MUTATIONS_REQUIRE_AUTH` | Bila `true`, `GET /mutations` wajib `Bearer <POLLER_INTERNAL_TOKEN>` atau sesi login. |
 | `SOURCE` | `gobiz` untuk mutasi asli, `mock` untuk data dummy. |
-| `DATABASE_URL` | DSN Postgres (mis. `postgres://user:pass@localhost:5432/gopay_merchant`). Buat databasenya dulu. Tanpa ini, user/klaim/reservasi hanya di memori. |
+| `DATABASE_URL` | DSN Postgres (mis. `postgres://user:pass@localhost:5432/gopay_merchant`). Buat databasenya dulu. Tanpa ini, user/klaim/dedupe hanya di memori. |
 | `GOBIZ_SESSION_KEY` | Kunci enkripsi sesi GoBiz: base64 dari 32 byte acak. Cara buat (PowerShell): `[Convert]::ToBase64String((1..32 \| ForEach-Object { Get-Random -Maximum 256 }))` — atau lihat `.env.example`. |
-| `POLLER_INTERNAL_TOKEN` | Token mesin untuk `/mdr/reserve`, `/inquiry`, `/status`. |
+| `POLLER_INTERNAL_TOKEN` | Token mesin untuk `/inquiry`, `/status` (dan `/mutations` bila `MUTATIONS_REQUIRE_AUTH=true`). |
 | `NOTIFY_PUSH_TOKEN` | Token push dari backend untuk `/notify-order`. |
-| `BACKEND_BASE_URL` | Alamat backend (default `http://localhost:8080`). |
+| `BACKEND_BASE_URL` | Fallback alamat backend (default `http://localhost:8080`). |
 | `SESSION_TTL` | Masa sesi dashboard (default 12 jam, maks 7 hari). |
 | `SESSION_COOKIE_SECURE` | `true` bila diakses lewat HTTPS. |
 | `APP_URL` | Origin dashboard (default `http://127.0.0.1:3101`). |
@@ -103,9 +109,11 @@ go build -o gopay-merchant-go-server.exe ./cmd/server
 .\gopay-merchant-go-server.exe
 ```
 
-Kalau log menampilkan `Wire loop AKTIF di proses ini`, robot sudah
-bekerja: setiap ada order PENDING, wire memeriksa mutasi GoBiz
-tiap 3 detik dan mengusulkan settlement yang cocok.
+Kalau log menampilkan `Push worker AKTIF` (atau diubah runtime lewat
+`POST /ui/config` tanpa restart), sensor memeriksa mutasi QRIS GoBiz
+dan mengirimkannya ke `POST /api/payment/notification` backend.
+Wire loop lama (`pending-orders`/`settlements`) dan `/mdr/reserve`
+dinonaktifkan (alokasi kode unik milik backend).
 
 > **Jangan jalankan `go run ./cmd/wire -loop` bersamaan dengan
 > server.** Server sudah menjalankan wire loop yang sama di dalam
@@ -132,7 +140,7 @@ Tanpa login, yang terbuka hanya `GET /health` dan `GET /mutations`
 
 | Peran | Bisa apa |
 |---|---|
-| `admin` | Semua yang bisa dilakukan `viewer`, plus: membuat/menonaktifkan user dan menjalankan action (`POST /ui/reserve`). |
+| `admin` | Semua yang bisa dilakukan `viewer`, plus: membuat/menonaktifkan user dan mengubah konfigurasi runtime (`POST /ui/config`). |
 | `viewer` | Membaca dashboard: `/proposals`, `/audit`, `/mutations`, `/ui/config`, `/notified-orders`. |
 
 Cek siapa yang login (wajib login):
@@ -161,29 +169,23 @@ curl http://127.0.0.1:3101/health
 # {"status":"ok","service":"gopay-merchant-go-poller","version":"1.0.0","port":3101, ...}
 ```
 
-Bagian **Status** di dashboard menampilkan kondisi service,
-jumlah transaksi diklaim, dan jumlah entri audit (tombol
-**Muat ulang status**). Bagian **Konfigurasi** hanya menampilkan
-nilai aman (tanpa token/path/merchant/HP/OTP/QRIS) dan tidak bisa
-diubah dari UI.
+Bagian **Status & Observabilitas Push** di dashboard menampilkan
+indikator kesehatan service (`healthy`, `push_status`), waktu poll & push
+terakhir sukses, jumlah antrean pending, jumlah `manual_backlog` (>5 menit),
+dan `listing_lag_seconds` (tombol **Muat ulang status**).
 
-### 7. Uji reserve + step-up (alat tes dummy)
+### 7. Konfigurasi runtime + step-up (tanpa restart)
 
-Di dashboard, bagian **Uji MDR (dummy saja)** — reservasi total
-saja, bukan kredit dan bukan order nyata:
+Di dashboard, bagian **Konfigurasi Runtime** (khusus `admin`):
 
-1. Isi **Order ID (dummy)** (contoh terisi: `ORDER-UI-DUMMY-001`)
-   dan **Harga paket** (contoh terisi: `100000`).
-2. Klik **Hitung dan reserve total**.
-3. Dialog **Konfirmasi password** muncul ("Aksi ini perlu
-   konfirmasi password lagi sebelum dijalankan.") — isi password
-   akun kamu, klik **Konfirmasi**. (Ini step-up: action dari
-   dashboard tetap minta password lagi kecuali datang dari origin
-   dashboard yang cocok dengan `APP_URL`.)
-4. Hasil hijau: "Reservasi berhasil (uji saja, bukan kredit.)"
-   Contoh nyata: harga 100000, fee 0, kode unik 1623,
-   total 101623, berlaku 15 menit. Saldo tidak berubah sampai
-   admin mengonfirmasi.
+1. Atur `push_enabled`, `push_base_url`, `push_device_token` (kosongkan
+   bila tidak mengganti), `push_interval_ms`, dan `push_max_skew_seconds`.
+2. Klik **Simpan konfigurasi runtime**.
+3. Jika aksi datang dari luar origin dashboard yang cocok dengan `APP_URL`,
+   dialog **Konfirmasi password** muncul (step-up 10 menit) → isi password
+   lalu klik **Konfirmasi**.
+4. Konfigurasi aktif langsung tanpa restart server; `push_device_token`
+   tidak pernah ditampilkan ulang oleh server.
 
 ### 8. Logout
 
@@ -203,14 +205,15 @@ dengan satu order, tanpa menunggu siklus wire:
 curl -X POST http://127.0.0.1:3101/inquiry `
   -H "Authorization: Bearer <POLLER_INTERNAL_TOKEN>" `
   -H "Content-Type: application/json" `
-  -d '{"order_id":"ORDER-1","total_snapshot":101623,"price":100000,"fee":0,"mdr":1623,"status":"PENDING","created_at":"2026-12-07T13:00:00Z","expiry_at":"2026-12-07T14:00:00Z","grace_end_at":"2026-12-07T14:15:00Z"}'
+  -d '{"order_id":"ORDER-1","total_snapshot":101623,"status":"PENDING","created_at":"2026-12-07T13:00:00Z","expiry_at":"2026-12-07T14:00:00Z","grace_end_at":"2026-12-07T14:15:00Z"}'
 # {"order_id":"ORDER-1","matched":true,"transaction_id":"...","amount":101623,
-#  "transacted_at":"...","mdr_cocok":true,"reason":"nominal-persis","checked_at":"..."}
+#  "transacted_at":"...","mdr_cocok":null,"reason":"nominal-persis","checked_at":"..."}
 ```
 
-Aturan: `price`/`fee`/`mdr` (199–1999) **wajib** dari backend —
-kode unik datang dari backend, bukan dikarang poller. Harus
-`total_snapshot == price + fee + mdr` dan status `PENDING`.
+Aturan: nominal diperlakukan **opaque** — wajib hanya `order_id`,
+`total_snapshot`, `status` (`PENDING`), dan timestamp; `price`/`fee`/`mdr`
+opsional dan tidak divalidasi ulang oleh poller (model fee 0,3% dan
+validasi 199..1999 tidak dipakai).
 Di mode gobiz tidak ada fallback mock: error GoBiz → 500.
 
 **Check status** — tanyakan status pencocokan satu order
@@ -234,8 +237,9 @@ berlaku lagi. Jangan menaruh kredensial baru atau lama di log/commit.
 
 | Kredensial | Prosedur rotasi | Dampak ke yang sedang berjalan |
 |---|---|---|
+| `PUSH_DEVICE_TOKEN` | Buat token baru di backend (`tdt_...`) → ubah **live tanpa restart** lewat `POST /ui/config` / dashboard (atau perbarui `.env` + restart). | Token lama langsung ditolak `401` oleh backend; bila status server sempat `unauthorized`, rotasi via `POST /ui/config` langsung memulihkan push tanpa restart. |
 | `GOBIZ_SESSION_KEY` | Buat kunci baru base64 32 byte → ganti di `.env` → restart server → jalankan `go run ./cmd/login` untuk membuat sesi terenkripsi baru. | File sesi lama gagal didekripsi (sengaja) → sesi GoBiz lama mati sampai login ulang OTP. |
-| `POLLER_INTERNAL_TOKEN` | Ganti nilai di `.env` → restart server → perbarui token di pemanggil `/mdr/reserve`, `/inquiry`, `/status`. | Pemanggil dengan token lama langsung ditolak `401`. |
+| `POLLER_INTERNAL_TOKEN` | Ganti nilai di `.env` → restart server → perbarui token di pemanggil `/inquiry`, `/status` (dan `/mutations` bila `MUTATIONS_REQUIRE_AUTH=true`). | Pemanggil dengan token lama langsung ditolak `401`. |
 | `BRIDGE_INTERNAL_TOKEN` | Ganti nilai di `.env` poller **dan** di konfigurasi backend → restart backend lalu server poller. | Token lama langsung ditolak di kedua sisi. |
 | `NOTIFY_PUSH_TOKEN` | Ganti nilai di `.env` → restart server → perbarui token push di backend. | Push dengan token lama langsung ditolak `401` (bila kosong di server, `/notify-order` menjawab `500`). |
 | Password user dashboard | Lewat API: `POST /auth/password` `{old_password, new_password}` (user login sendiri); atau lewat CLI operator: `go run ./cmd/user passwd --username <nama>`. | **Semua sesi user itu dan token step-up-nya langsung dicabut** (`401` di request berikutnya); login dengan password lama ditolak `401`. |
@@ -257,7 +261,7 @@ berlaku lagi. Jangan menaruh kredensial baru atau lama di log/commit.
   (username + IP) → **429**
   `{"error": "terlalu banyak percobaan, coba lagi nanti"}`.
   Berlaku juga untuk `POST /auth/confirm`.
-- **Step-up:** action (`POST /ui/reserve`, `POST /auth/users`,
+- **Step-up:** action (`POST /ui/config`, `POST /auth/users`,
   `POST /auth/users/:id/disable`) yang datang dari dashboard
   sendiri (header `Origin`/`Referer` cocok dengan `APP_URL`,
   default `http://127.0.0.1:3101`) + sesi valid → jalan tanpa
@@ -310,32 +314,30 @@ token yang bisa dibaca.
   (belum dikunci lead); jalan darurat sementara adalah memutar
   `GOBIZ_SESSION_KEY` agar salinan file sesi lama tidak terbaca.
 
-## Kontrak backend
+## Kontrak backend (push-only QRIS)
 
-Robot ini tidak tahu apa-apa soal bisnismu — ia hanya bicara dengan
-backend lewat dua endpoint HTTP. Backend kamu harus menyediakan
-keduanya (path di bawah adalah kontrak saat ini; kalau backend kamu
-memakai path lain, ubah di `internal/wire/wire.go` pada
-`FetchBackendPendingOrders` / `SettleBackendOrder`).
+Robot ini menjadi **sensor GoBiz + pengirim mutasi QRIS (push-only)**
+dan mengirim setiap transaksi QRIS pemasukan ke satu endpoint backend:
 
-Semua panggilan memakai header
-`Authorization: Bearer <BRIDGE_INTERNAL_TOKEN>` dan base URL dari
-`BACKEND_BASE_URL`.
+- **Endpoint:** `POST {PUSH_BACKEND_BASE_URL}/api/payment/notification`
+- **Header:** `Authorization: Bearer <PUSH_DEVICE_TOKEN>`
+- **Body JSON:** `providerReference` (`transaction_id` GoBiz), `amount`
+  (integer rupiah, diperlakukan opaque), `mutatedAt` (ISO 8601 dengan
+  offset; memakai waktu `CAPTURE` bila muncul ganda dengan `SETTLEMENT`),
+  dan `rawPayload` opsional (berisi `outlet_id`, `outlet_name`, `payment_type`,
+  `status`, `source`).
+- **Balasan backend:** `200` berarti selesai (`settled:true`, `created:false`,
+  atau `settled:false`) — jangan kirim ulang; `401` menghentikan push
+  dengan status `unauthorized` sampai token diganti; `4xx` lain dicatat
+  `rejected` tanpa retry; `5xx`/jaringan di-retry dengan backoff.
+- **Kesiapan waktu:** transaksi yang melewati `PUSH_MAX_SKEW_SECONDS`
+  (default `300` detik) dicatat sebagai `manual_backlog` tanpa retry loop.
+- **Yang dinonaktifkan:** wire loop lama (`/api/internal/topup/pending-orders`
+  & `/api/internal/topup/settlements`), `/mdr/reserve`, dan `/ui/reserve`.
 
-| Endpoint backend | Keterangan |
-|---|---|
-| `GET /api/internal/topup/pending-orders` | Mengembalikan array JSON order PENDING: `order_id`, `total_snapshot`, `created_at`, `expiry_at`, `grace_end_at`, `status`. Opsional untuk cek MDR eksplisit: `price`, `fee`, `mdr`. Hanya order `PENDING` yang diproses. |
-| `POST /api/internal/topup/settlements` | Body JSON: `order_id`, `transaction_id`, `amount`, `transacted_at`. Backend wajib: (1) memastikan `amount` sama persis dengan total order, (2) **menolak reuse `transaction_id`** (satu transaksi hanya untuk satu order, misal jawab 409), (3) mengkredit saldo sesuai aturan bisnisnya sendiri — robot hanya memberitahu order mana yang terbayar, bukan menentukan jumlah kredit. |
-
-Jendela settlement ditentukan backend lewat `expiry_at` /
-`grace_end_at` tiap order (di pemakaian awal: 60 menit + 15 menit
-grace = 75 menit dari `created_at`).
-
-Sebaliknya, backend juga bisa membangunkan robot lewat
+Sebaliknya, backend juga bisa membangunkan sensor lewat
 `POST /notify-order` di server ini (wajib header
-`Authorization: Bearer <NOTIFY_PUSH_TOKEN>`) setiap
-ada order baru — robot lalu langsung menjalankan satu siklus wire,
-tanpa menunggu interval 3 detik.
+`Authorization: Bearer <NOTIFY_PUSH_TOKEN>`).
 
 ## Endpoint server ini
 
@@ -346,15 +348,16 @@ Jangan expose port ini ke jaringan tanpa auth tambahan.
 |---|---|
 | `GET /` | Dashboard (UI statis, wajib login). |
 | `GET /login` | Halaman login (tanpa login). |
-| `GET /health` | Cek server hidup. |
+| `GET /health` | Cek server hidup + observabilitas push (`healthy`, `push_status`, `last_poll_success_at`, `last_push_success_at`, `pending_queue_count`, `manual_backlog_count`, `listing_lag_seconds`). |
 | `GET /proposals` | Usulan settlement dari mutasi GoBiz (baca saja, wajib login). |
 | `GET /audit` | Jejak keputusan pencocokan (wajib login). |
-| `GET /mutations` | Riwayat pembayaran (baca saja, terbaru dulu; query `start_time`/`end_time` RFC3339 opsional; tanpa rentang di mode gobiz = 24 jam terakhir). |
+| `GET /mutations` | Riwayat pembayaran (baca saja, terbaru dulu; terbuka bila `MUTATIONS_REQUIRE_AUTH=false`, wajib Bearer token atau sesi bila `true`). |
 | `GET /ui/config` | Konfigurasi aman saja (tanpa token/path/merchant/HP/OTP/QRIS, wajib login). |
+| `POST /ui/config` | Ubah konfigurasi runtime sensor push tanpa restart (admin + step-up). |
 | `GET /notified-orders` | Daftar order yang masuk lewat push dari backend (wajib login). |
-| `POST /ui/reserve` | Alat tes lokal: reservasi MDR (admin + step-up, kecuali dari origin dashboard). |
-| `POST /mdr/reserve` | Reservasi MDR, wajib `Authorization: Bearer <POLLER_INTERNAL_TOKEN>`. |
-| `POST /inquiry` | Inquiry sinkron: wajib `Authorization: Bearer <POLLER_INTERNAL_TOKEN>`, `price`/`fee`/`mdr` (199–1999) wajib dari backend. |
+| `POST /ui/reserve` | Dinonaktifkan (`410 Gone`) — alokasi kode unik milik backend. |
+| `POST /mdr/reserve` | Dinonaktifkan (`410 Gone`) — alokasi kode unik milik backend. |
+| `POST /inquiry` | Inquiry sinkron (nominal opaque, `price`/`fee`/`mdr` opsional): wajib `Authorization: Bearer <POLLER_INTERNAL_TOKEN>`. |
 | `GET /status` | Check status order: wajib `Authorization: Bearer <POLLER_INTERNAL_TOKEN>` atau sesi login; query `order_id` wajib, `transaction_id` opsional. |
 | `POST /notify-order` | Push order baru dari backend — hanya membangunkan wire loop (wajib `Authorization: Bearer <NOTIFY_PUSH_TOKEN>`). |
 | `POST /auth/login` | Login username + password → cookie sesi `gopay_session`. |
@@ -366,24 +369,19 @@ Jangan expose port ini ke jaringan tanpa auth tambahan.
 | `POST /auth/users` | Buat user (admin + step-up). |
 | `POST /auth/users/:id/disable` | Nonaktifkan user + cabut semua sesinya (admin + step-up). |
 
-## Aturan pencocokan (yang wajib dipahami pemakai)
+## Aturan nominal & filter QRIS (yang wajib dipahami pemakai)
 
-- Nominal harus **persis sama**: `total = harga + MDR + fee`.
-  MDR = kode unik (199–1999). Fee = `ceil(harga × 0,3%)` hanya bila
-  harga > Rp 500.000, bila tidak fee = 0.
-- Mutasi GoBiz datang dalam **satuan minor (rupiah × 100)** — misal
-  Rp 2.780 tampil sebagai `278000`. Robot membagi 100; mutasi yang
-  tidak habis dibagi 100 dilewati.
-- Jendela cocok: `created_at <= transacted_at <= grace_end_at`
-  (60 menit + 15 menit grace = 75 menit).
-- Satu `transaction_id` hanya untuk satu order (yang terawal menang).
-- Bila order mengirim rincian price/fee/mdr, MDR tersirat dari mutasi
-  (`amount - price - fee`) **wajib sama** dengan MDR order — kalau
-  beda, tidak diusulkan (alasan `mdr-tidak-cocok`). MDR **tidak
-  pernah dikarang**.
-- Semua keputusan tercatat di `wire-decisions.log` (JSON per baris:
-  `transaction_id`, `amount`, `transacted_at`, `order_id`,
-  `decision`, `reason`, `mdr_order`, `mdr_tersirat`, `mdr_cocok`).
+- Nominal diperlakukan **opaque**: angka final dari backend adalah kebenaran;
+  aplikasi tidak menurunkan/memvalidasi ulang `unique`/`mdr` dan **tidak**
+  memakai model `fee` 0,3% di atas Rp 500.000.
+- Untuk push notification: hanya mutasi **QRIS** pemasukan (`CAPTURE` /
+  `SETTLEMENT`) yang dikirim; dompet GoPay, `refund`, `void`, dan `reversal`
+  dilewati. Bila muncul ganda (`CAPTURE` lalu `SETTLEMENT`), dipakai waktu
+  `CAPTURE` sebagai `mutatedAt`.
+- Mutasi GoBiz datang dalam **satuan minor (rupiah × 100)** — robot
+  membagi 100; mutasi yang tidak habis dibagi 100 dilewati.
+- Transaksi yang usianya melewati `PUSH_MAX_SKEW_SECONDS` (default 300s)
+  dicatat sebagai `manual_backlog` dan **tidak** di-retry terus ke backend.
 
 ## Troubleshooting
 
@@ -430,8 +428,9 @@ internal/gobiz/      # klien GoBiz + sesi terenkripsi (session_crypto.go)
                      #   + pagination + allowlist route
 internal/mock/       # loader file dummy data/
 internal/store/      # Store: MemoryStore + PostgresStore (GORM),
-                     #   termasuk model User + Session
-internal/reserve/    # reserveTotal (idempotent, anti-tabrakan)
+                     #   termasuk User, Session, PushedTransaction, PushCheckpoint
+internal/push/       # sensor GoBiz + pengirim mutasi QRIS push-only
+internal/reserve/    # (legacy POC — endpoint dinonaktifkan)
 internal/bridge/     # jembatan POC (mock, bukan endpoint asli)
 internal/wire/       # wiring ke backend + jeda loop
 internal/wirelog/    # log keputusan wire ke file

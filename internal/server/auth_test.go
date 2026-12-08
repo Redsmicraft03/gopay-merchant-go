@@ -184,14 +184,14 @@ func TestViewer403DiRouteAdmin(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("viewer GET /proposals = %d, mau 200", status)
 	}
-	// Viewer tidak boleh: kelola user, action reserve.
+	// Viewer tidak boleh: kelola user, ubah runtime config (C12: /ui/reserve diganti POST /ui/config).
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodGet, "/auth/users"},
 		{http.MethodPost, "/auth/users"},
 		{http.MethodPost, "/auth/users/id-dummy/disable"},
-		{http.MethodPost, "/ui/reserve"},
+		{http.MethodPost, "/ui/config"},
 	} {
-		status, body := doRequest(t, srv, tc.method, tc.path, []byte(`{"order_id":"O","price":1000}`), map[string]string{"Content-Type": "application/json", "Cookie": cookie})
+		status, body := doRequest(t, srv, tc.method, tc.path, []byte(`{"push_interval_ms":4000}`), map[string]string{"Content-Type": "application/json", "Cookie": cookie})
 		if status != 403 || !strings.Contains(string(body), "forbidden") {
 			t.Fatalf("%s %s viewer = %d %s, mau 403 forbidden", tc.method, tc.path, status, body)
 		}
@@ -226,19 +226,21 @@ func TestHealthDanMutationsTetapTerbuka(t *testing.T) {
 }
 
 func TestStepUpAction(t *testing.T) {
+	// DIPERBARUI (kontrak docs/contracts/payment-notification.md A2 + C12):
+	// action admin aktif yang diuji adalah POST /ui/config.
 	srv := NewServer(testConfig(t, writeDummyData(t)), store.NewMemoryStore())
 	seedAdmin(t, srv)
 	cookie := loginCookie(t, srv, "admin", "password123")
-	reserve := []byte(`{"order_id":"ORDER-STEP-001","price":1000}`)
+	actionBody := []byte(`{"push_interval_ms":4000}`)
 	ct := map[string]string{"Content-Type": "application/json", "Cookie": cookie}
 	// Dari origin lain tanpa token step-up -> 401 konfirmasi.
-	status, body := doRequest(t, srv, http.MethodPost, "/ui/reserve", reserve,
+	status, body := doRequest(t, srv, http.MethodPost, "/ui/config", actionBody,
 		map[string]string{"Content-Type": "application/json", "Cookie": cookie, "Origin": "http://jahat.example"})
 	if status != 401 || !strings.Contains(string(body), "konfirmasi password diperlukan") {
 		t.Fatalf("action origin lain tanpa step-up = %d %s, mau 401 konfirmasi", status, body)
 	}
 	// Tanpa Origin sama sekali juga wajib step-up.
-	status, _ = doRequest(t, srv, http.MethodPost, "/ui/reserve", reserve, ct)
+	status, _ = doRequest(t, srv, http.MethodPost, "/ui/config", actionBody, ct)
 	if status != 401 {
 		t.Fatalf("action tanpa Origin tanpa step-up = %d, mau 401", status)
 	}
@@ -260,19 +262,19 @@ func TestStepUpAction(t *testing.T) {
 	if stepToken == "" {
 		t.Fatalf("confirm tidak mengembalikan step_up_token: %s", body)
 	}
-	status, _ = doRequest(t, srv, http.MethodPost, "/ui/reserve", reserve,
+	status, _ = doRequest(t, srv, http.MethodPost, "/ui/config", actionBody,
 		map[string]string{"Content-Type": "application/json", "Cookie": cookie, "Origin": "http://jahat.example", "X-Step-Up-Token": stepToken})
 	if status != 200 {
 		t.Fatalf("action dengan step-up = %d, mau 200", status)
 	}
 	// Dari origin dashboard + sesi valid -> jalan tanpa step-up.
-	status, _ = doRequest(t, srv, http.MethodPost, "/ui/reserve", []byte(`{"order_id":"ORDER-STEP-002","price":1000}`),
+	status, _ = doRequest(t, srv, http.MethodPost, "/ui/config", []byte(`{"push_interval_ms":5000}`),
 		map[string]string{"Content-Type": "application/json", "Cookie": cookie, "Origin": "http://127.0.0.1:3101"})
 	if status != 200 {
 		t.Fatalf("action dari origin dashboard = %d, mau 200", status)
 	}
 	// Token step-up salah -> 401.
-	status, _ = doRequest(t, srv, http.MethodPost, "/ui/reserve", []byte(`{"order_id":"ORDER-STEP-003","price":1000}`),
+	status, _ = doRequest(t, srv, http.MethodPost, "/ui/config", []byte(`{"push_interval_ms":6000}`),
 		map[string]string{"Content-Type": "application/json", "Cookie": cookie, "Origin": "http://jahat.example", "X-Step-Up-Token": "salah"})
 	if status != 401 {
 		t.Fatalf("action step-up salah = %d, mau 401", status)
@@ -286,10 +288,6 @@ func TestStepUpTerikatSesi(t *testing.T) {
 	srv := NewServer(testConfig(t, writeDummyData(t)), store.NewMemoryStore())
 	seedAdmin(t, srv)
 	cookie := loginCookie(t, srv, "admin", "password123")
-	// Token dibuat lewat service dengan TTL default 10 menit — untuk
-	// menguji kedaluwarsa, token untuk sesi lain tidak berlaku
-	// (terikat sesi itu saja) + token salah ditolak.
-	// (Kedawarsa waktu diuji di level service: TestStepUp.)
 	status, body := doRequest(t, srv, http.MethodPost, "/auth/confirm", []byte(`{"password":"password123"}`),
 		map[string]string{"Content-Type": "application/json", "Cookie": cookie})
 	if status != 200 {
@@ -298,12 +296,11 @@ func TestStepUpTerikatSesi(t *testing.T) {
 	var parsed map[string]any
 	_ = json.Unmarshal(body, &parsed)
 	stepToken, _ := parsed["step_up_token"].(string)
-	// Logout -> sesi (dan step-up-nya) mati; token step-up lama tidak berlaku.
 	if _, err := srv.auth.CreateUser("admin2", "password123", "admin"); err != nil {
 		t.Fatal(err)
 	}
 	cookie2 := loginCookie(t, srv, "admin2", "password123")
-	status, _ = doRequest(t, srv, http.MethodPost, "/ui/reserve", []byte(`{"order_id":"ORDER-STEP-004","price":1000}`),
+	status, _ = doRequest(t, srv, http.MethodPost, "/ui/config", []byte(`{"push_interval_ms":4500}`),
 		map[string]string{"Content-Type": "application/json", "Cookie": cookie2, "Origin": "http://jahat.example", "X-Step-Up-Token": stepToken})
 	if status != 401 {
 		t.Fatalf("step-up sesi lain = %d, mau 401", status)

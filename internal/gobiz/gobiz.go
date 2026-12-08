@@ -883,6 +883,9 @@ func parseAmount(v any) (int64, bool) {
 type FetchOptions struct {
 	StartTime string
 	EndTime   string
+	// PaymentTypes opsional untuk membatasi payment_types (mis. "QRIS").
+	// Kosong = TransactionPaymentTypes ("QRIS,GOPAY").
+	PaymentTypes string
 	// Session yang sudah dipegang pemanggil. Bila diisi, file sesi
 	// TIDAK dibaca dan TIDAK ditulis (berguna untuk tes); bila tidak
 	// diisi, sesi dibaca dari file dan hasil refresh disimpan kembali.
@@ -963,11 +966,15 @@ func (c Config) FetchTransactionsDetailed(ctx context.Context, opts FetchOptions
 	seen := make(map[string]bool)
 	var all []types.Mutasi
 	skippedTotal := 0
+	paymentTypes := strings.TrimSpace(opts.PaymentTypes)
+	if paymentTypes == "" {
+		paymentTypes = TransactionPaymentTypes
+	}
 	for page := 0; page < maxPages; page++ {
 		params := urlpkg.Values{}
 		params.Set("merchant_ids", effectiveMerchantID)
 		params.Set("statuses", TransactionStatuses)
-		params.Set("payment_types", TransactionPaymentTypes)
+		params.Set("payment_types", paymentTypes)
 		params.Set("from", fmt.Sprintf("%d", page*PageSize))
 		params.Set("size", fmt.Sprintf("%d", PageSize))
 		if opts.StartTime != "" {

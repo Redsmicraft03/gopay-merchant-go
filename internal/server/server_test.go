@@ -35,8 +35,12 @@ func testConfig(t *testing.T, dataDir string) config.ServerConfig {
 		},
 		PollerInternalToken: "TOKEN-INTERNAL-TEST",
 		MDRDurationMs:       900000, DatabaseURL: "",
-		UIPath:          "../../web/ui.html",
-		NotifyPushToken: "TOKEN-PUSH-TEST",
+		UIPath:             "../../web/ui.html",
+		NotifyPushToken:    "TOKEN-PUSH-TEST",
+		PushBackendBaseURL: "http://localhost:8080",
+		PushDeviceToken:    "tdt_RAHASIA_TEST",
+		PushIntervalMs:     3000,
+		PushMaxSkewSeconds: 300,
 	}
 }
 
@@ -111,7 +115,7 @@ func TestUIConfigHanyaFieldAman(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("ui/config = %d %s", status, body)
 	}
-	for _, forbidden := range []string{"TOKEN-INTERNAL-TEST", "MERCHANT-RAHASIA-TEST", "tidak-ada-sesi.json", "DATABASE_URL"} {
+	for _, forbidden := range []string{"TOKEN-INTERNAL-TEST", "MERCHANT-RAHASIA-TEST", "tidak-ada-sesi.json", "DATABASE_URL", "tdt_RAHASIA_TEST", "push_device_token"} {
 		if strings.Contains(string(body), forbidden) {
 			t.Fatalf("ui/config mengandung %q, tidak boleh (hanya field aman)", forbidden)
 		}
@@ -120,8 +124,8 @@ func TestUIConfigHanyaFieldAman(t *testing.T) {
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		t.Fatalf("ui/config bukan JSON: %v", err)
 	}
-	if parsed["source"] != "mock" || parsed["port"] != float64(3101) || parsed["db_configured"] != false || parsed["session_file_exists"] != false {
-		t.Fatalf("ui/config = %+v, mau source mock port 3101 db false session false", parsed)
+	if parsed["source"] != "mock" || parsed["port"] != float64(3101) || parsed["db_configured"] != false || parsed["session_file_exists"] != false || parsed["push_token_configured"] != true {
+		t.Fatalf("ui/config = %+v, mau source mock port 3101 db false session false push_token_configured true", parsed)
 	}
 }
 
@@ -165,59 +169,23 @@ func TestProposalsMockDuaLaluNol(t *testing.T) {
 }
 
 func TestMDRReserveAuth(t *testing.T) {
-	// Token kosong -> 500.
-	cfg := testConfig(t, writeDummyData(t))
-	cfg.PollerInternalToken = ""
-	srv := NewServer(cfg, store.NewMemoryStore())
-	status, _ := doRequest(t, srv, http.MethodPost, "/mdr/reserve", []byte(`{"order_id":"ORDER-X","price":1000}`), map[string]string{"Content-Type": "application/json"})
-	if status != 500 {
-		t.Fatalf("token kosong = %d, mau 500", status)
-	}
-	// Token salah -> 401.
-	srv = NewServer(testConfig(t, writeDummyData(t)), store.NewMemoryStore())
-	status, _ = doRequest(t, srv, http.MethodPost, "/mdr/reserve", []byte(`{"order_id":"ORDER-X","price":1000}`), map[string]string{"Content-Type": "application/json", "Authorization": "Bearer SALAH"})
-	if status != 401 {
-		t.Fatalf("token salah = %d, mau 401", status)
-	}
-	// Token benar -> 200, total = harga + fee + kode unik 199-1999.
+	// DIPERBARUI (kontrak docs/contracts/payment-notification.md C12):
+	// /mdr/reserve dan /ui/reserve dinonaktifkan (410 Gone) karena alokasi
+	// kode unik milik backend.
+	srv := NewServer(testConfig(t, writeDummyData(t)), store.NewMemoryStore())
 	status, body := doRequest(t, srv, http.MethodPost, "/mdr/reserve", []byte(`{"order_id":"ORDER-X","price":1000}`), map[string]string{"Content-Type": "application/json", "Authorization": "Bearer TOKEN-INTERNAL-TEST"})
-	if status != 200 {
-		t.Fatalf("token benar = %d %s, mau 200", status, body)
+	if status != 410 || !strings.Contains(string(body), "endpoint-dinonaktifkan") {
+		t.Fatalf("mdr/reserve = %d %s, mau 410 endpoint-dinonaktifkan", status, body)
 	}
-	var parsed map[string]any
-	_ = json.Unmarshal(body, &parsed)
-	total := parsed["total"].(float64)
-	unique := parsed["unique_code"].(float64)
-	if total != 1000+unique || unique < 199 || unique > 1999 {
-		t.Fatalf("reserve = %+v, mau total = 1000 + kode unik 199-1999", parsed)
-	}
-	// Idempotent: order sama lagi -> total sama.
-	status, body2 := doRequest(t, srv, http.MethodPost, "/mdr/reserve", []byte(`{"order_id":"ORDER-X","price":1000}`), map[string]string{"Content-Type": "application/json", "Authorization": "Bearer TOKEN-INTERNAL-TEST"})
-	if status != 200 {
-		t.Fatalf("reserve ulang = %d %s", status, body2)
-	}
-	var parsed2 map[string]any
-	_ = json.Unmarshal(body2, &parsed2)
-	if parsed2["total"] != total {
-		t.Fatalf("reserve ulang total = %v, mau sama %v", parsed2["total"], total)
-	}
-	// DIPERBARUI (perubahan perilaku disengaja, kontrak §3.3):
-	// /ui/reserve kini wajib sesi admin + step-up (kecuali dari
-	// origin dashboard). Tanpa cookie -> 401.
 	status, _ = doRequest(t, srv, http.MethodPost, "/ui/reserve", []byte(`{"order_id":"ORDER-Y","price":1000}`), map[string]string{"Content-Type": "application/json"})
 	if status != 401 {
 		t.Fatalf("ui/reserve tanpa login = %d, mau 401", status)
 	}
 	seedAdmin(t, srv)
 	cookie := loginCookie(t, srv, "admin", "password123")
-	status, _ = doRequest(t, srv, http.MethodPost, "/ui/reserve", []byte(`{"order_id":"ORDER-Y","price":1000}`), map[string]string{"Content-Type": "application/json", "Cookie": cookie, "Origin": "http://127.0.0.1:3101"})
-	if status != 200 {
-		t.Fatalf("ui/reserve admin dari origin dashboard = %d, mau 200", status)
-	}
-	// Body tidak valid -> 400.
-	status, _ = doRequest(t, srv, http.MethodPost, "/mdr/reserve", []byte(`{"order_id":"","price":0}`), map[string]string{"Content-Type": "application/json", "Authorization": "Bearer TOKEN-INTERNAL-TEST"})
-	if status != 400 {
-		t.Fatalf("body tidak valid = %d, mau 400", status)
+	status, body = doRequest(t, srv, http.MethodPost, "/ui/reserve", []byte(`{"order_id":"ORDER-Y","price":1000}`), map[string]string{"Content-Type": "application/json", "Cookie": cookie, "Origin": "http://127.0.0.1:3101"})
+	if status != 410 || !strings.Contains(string(body), "endpoint-dinonaktifkan") {
+		t.Fatalf("ui/reserve admin = %d %s, mau 410 endpoint-dinonaktifkan", status, body)
 	}
 }
 
