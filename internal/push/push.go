@@ -9,8 +9,8 @@
 //   - Hanya push transaksi baru dalam batas max skew (default 300s);
 //     backlog > max skew dicatat manual_backlog tanpa retry loop (A5).
 //   - 200 -> selesai (jangan kirim ulang); 401 -> berhenti push & status
-//     unauthorized (B10); 4xx lain -> rejected tanpa retry; 5xx/jaringan
-//     -> retry dengan backoff (A1).
+//     unauthorized (B10); 429 -> retry dengan backoff; 422 dan 4xx lain
+//     -> rejected tanpa retry; 5xx/jaringan -> retry dengan backoff (A1).
 //   - Redaksi log: tidak pernah mencatat device token, cookie/token GoBiz,
 //     atau payload mentah penuh (B11).
 package push
@@ -63,7 +63,7 @@ const (
 	NotificationPath      = "/api/payment/notification"
 )
 
-// BackoffSchedule adalah jadwal jeda retry untuk 5xx/jaringan.
+// BackoffSchedule adalah jadwal jeda retry untuk 429/5xx/jaringan.
 // ASUMSI (payment-notification §11.4, belum dikunci lead): backoff eksponensial terbatas.
 var BackoffSchedule = []time.Duration{
 	2 * time.Second,
@@ -779,7 +779,7 @@ func (w *Worker) RunCycle(ctx context.Context) {
 			break
 		}
 
-		if sendErr == nil && httpStatus >= 400 && httpStatus < 500 {
+		if sendErr == nil && httpStatus >= 400 && httpStatus < 500 && httpStatus != http.StatusTooManyRequests {
 			item.Status = TxStatusRejected
 			item.LastError = fmt.Sprintf("ditolak-http-%d", httpStatus)
 			_ = w.store.UpsertPushedTransaction(item)
@@ -787,15 +787,21 @@ func (w *Worker) RunCycle(ctx context.Context) {
 			continue
 		}
 
-		// 5xx atau gangguan jaringan -> retry dengan backoff.
-		item.LastError = "gagal-kirim-sementara"
+		// 429, 5xx, atau gangguan jaringan -> retry dengan backoff.
+		errCode := "push-gagal-sementara"
+		if sendErr == nil && httpStatus == http.StatusTooManyRequests {
+			item.LastError = "rate-limit-429"
+			errCode = "rate-limit"
+		} else {
+			item.LastError = "gagal-kirim-sementara"
+		}
 		_ = w.store.UpsertPushedTransaction(item)
 		w.mu.Lock()
 		w.consecutiveFailures++
 		backoff := BackoffForAttempt(w.consecutiveFailures)
 		w.nextRetryAt = now.Add(backoff)
 		w.status = WorkerStatusError
-		w.lastErrorCode = "push-gagal-sementara"
+		w.lastErrorCode = errCode
 		w.mu.Unlock()
 		pushHadTransientErr = true
 		log.Printf("[push] tx=%s status=%d outcome=retry_backoff", item.TransactionID, httpStatus)

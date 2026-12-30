@@ -11,6 +11,7 @@ wire-decisions.log
 /gopay-merchant-go-server
 /gopay-merchant-go-wire
 /gopay-merchant-go-login
+/mitrain-gopay-server
 *.exe
 
 # Arsip transfer sekali pakai

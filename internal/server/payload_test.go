@@ -145,6 +145,71 @@ func TestInquirySinkronMockDanValidasi(t *testing.T) {
 	}
 }
 
+func TestInquiryExpiredDalamMasaTenggang(t *testing.T) {
+	srv := NewServer(testConfig(t, writeInquiryDummyData(t)), store.NewMemoryStore())
+	authHdr := map[string]string{"Content-Type": "application/json", "Authorization": "Bearer TOKEN-INTERNAL-TEST"}
+
+	// Order EXPIRED dengan mutasi 10:05:00Z masih dalam masa tenggang (09:00..10:15) -> match.
+	inGraceBody := []byte(`{
+		"order_id":"ORD-EXP-IN-GRACE",
+		"total_snapshot":12876,
+		"created_at":"2026-10-29T09:00:00Z",
+		"expiry_at":"2026-10-29T10:00:00Z",
+		"grace_end_at":"2026-10-29T10:15:00Z",
+		"status":"EXPIRED"
+	}`)
+	status, body := doRequest(t, srv, http.MethodPost, "/inquiry", inGraceBody, authHdr)
+	if status != 200 {
+		t.Fatalf("inquiry EXPIRED in grace = %d %s, mau 200", status, body)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp["matched"] != true || resp["transaction_id"] != "01a1867d-b620-7000-838c-b6c85363a165" || resp["amount"] != float64(12876) {
+		t.Fatalf("inquiry EXPIRED in grace body = %+v", resp)
+	}
+
+	// Order EXPIRED dengan mutasi 10:05:00Z di luar masa tenggang (09:00..09:15) -> tidak match.
+	outGraceBody := []byte(`{
+		"order_id":"ORD-EXP-OUT-GRACE",
+		"total_snapshot":12876,
+		"created_at":"2026-10-29T09:00:00Z",
+		"expiry_at":"2026-10-29T09:05:00Z",
+		"grace_end_at":"2026-10-29T09:15:00Z",
+		"status":"EXPIRED"
+	}`)
+	status, body = doRequest(t, srv, http.MethodPost, "/inquiry", outGraceBody, authHdr)
+	if status != 200 {
+		t.Fatalf("inquiry EXPIRED out grace = %d %s, mau 200", status, body)
+	}
+	var outResp map[string]any
+	if err := json.Unmarshal(body, &outResp); err != nil {
+		t.Fatal(err)
+	}
+	if outResp["matched"] != false || outResp["reason"] != string(types.ReasonOutOfWindow) {
+		t.Fatalf("inquiry EXPIRED out grace body = %+v, mau matched=false reason=%s", outResp, types.ReasonOutOfWindow)
+	}
+	status, statusBody := doRequest(t, srv, http.MethodGet, "/status?order_id=ORD-EXP-OUT-GRACE", nil, map[string]string{"Authorization": "Bearer TOKEN-INTERNAL-TEST"})
+	if status != 200 || !strings.Contains(string(statusBody), `"status":"EXPIRED"`) {
+		t.Fatalf("GET /status ORD-EXP-OUT-GRACE = %d %s, mau 200 status EXPIRED", status, statusBody)
+	}
+
+	// Status selain PENDING/EXPIRED tetap ditolak 400.
+	paidBody := []byte(`{
+		"order_id":"ORD-PAID-BAD",
+		"total_snapshot":12876,
+		"created_at":"2026-10-29T09:00:00Z",
+		"expiry_at":"2026-10-29T10:00:00Z",
+		"grace_end_at":"2026-10-29T10:15:00Z",
+		"status":"PAID"
+	}`)
+	status, body = doRequest(t, srv, http.MethodPost, "/inquiry", paidBody, authHdr)
+	if status != 400 {
+		t.Fatalf("inquiry status PAID = %d %s, mau 400", status, body)
+	}
+}
+
 func TestInquiryGobizModeDanTanpaFallback(t *testing.T) {
 	// Tanpa sesi GoBiz valid -> 500 sumber-gobiz-error, TIDAK jatuh ke mock.
 	cfgNoSess := testConfig(t, writeInquiryDummyData(t))

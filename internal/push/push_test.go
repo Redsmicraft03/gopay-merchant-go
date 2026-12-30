@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -403,5 +404,158 @@ func TestListingLagSecondsDiukur(t *testing.T) {
 	}
 	if h.LastPollSuccessAt == nil || h.LastPushSuccessAt == nil {
 		t.Fatalf("last_poll_success_at dan last_push_success_at harus terisi: %+v", h)
+	}
+}
+
+func TestAcceptanceBurst429RetryBackoff(t *testing.T) {
+	baseNow := time.Date(2026, 12, 30, 10, 5, 40, 0, time.UTC)
+	items := make([]map[string]any, 0, 32)
+	for i := 1; i <= 32; i++ {
+		items = append(items, map[string]any{
+			"transaction_id": fmt.Sprintf("TX-BURST-%02d", i),
+			"amount":         12876 + i,
+			"transacted_at":  baseNow.Add(-time.Duration(35-i) * time.Second).Format(time.RFC3339),
+			"source":         "mock",
+			"status":         "settlement",
+			"payment_type":   "QRIS",
+		})
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := writeMockMutationsFile(t, string(raw))
+
+	var mu sync.Mutex
+	calls := 0
+	rateLimitActive := true
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		cur := calls
+		limited := rateLimitActive
+		mu.Unlock()
+		if limited && cur > 30 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"settled":true}`))
+	}))
+	defer backend.Close()
+
+	st := store.NewMemoryStore()
+	curNow := baseNow
+	w := NewWorker(st, "mock", dir, gobiz.Config{}, RuntimeConfig{
+		Enabled: true, BaseURL: backend.URL, DeviceToken: "tdt_test", MaxSkewSeconds: 300,
+	})
+	w.nowFn = func() time.Time { return curNow }
+
+	// Siklus 1: 30 pertama 200 (pushed), ke-31 kena 429 -> masuk backoff, ke-31 & ke-32 tetap pending.
+	w.RunCycle(context.Background())
+	if calls != 31 {
+		t.Fatalf("siklus 1 calls = %d, mau 31 (30 sukses + 1 kena 429)", calls)
+	}
+	for i := 1; i <= 30; i++ {
+		rec, _ := st.GetPushedTransaction(fmt.Sprintf("TX-BURST-%02d", i))
+		if rec == nil || rec.Status != TxStatusPushed {
+			t.Fatalf("TX-BURST-%02d = %+v, mau pushed", i, rec)
+		}
+	}
+	for _, id := range []string{"TX-BURST-31", "TX-BURST-32"} {
+		rec, _ := st.GetPushedTransaction(id)
+		if rec == nil || rec.Status != TxStatusPending {
+			t.Fatalf("%s = %+v, mau tetap pending (bukan rejected)", id, rec)
+		}
+	}
+	if h := w.Health(); h.PendingQueueCount != 2 || h.Healthy || h.PushStatus != WorkerStatusError || h.LastErrorCode != "rate-limit" {
+		t.Fatalf("health setelah 429 = %+v, mau pending=2 healthy=false status=error last_error_code=rate-limit", h)
+	}
+
+	// Siklus 2 sebelum backoff 2s habis (+1s): tidak boleh memanggil backend.
+	curNow = baseNow.Add(1 * time.Second)
+	w.RunCycle(context.Background())
+	if calls != 31 {
+		t.Fatalf("selama backoff 2s calls = %d, mau tetap 31", calls)
+	}
+
+	// Siklus 3 setelah backoff 2s (+3s), backend masih 429 -> backoff naik ke 4s.
+	curNow = baseNow.Add(3 * time.Second)
+	w.RunCycle(context.Background())
+	if calls != 32 {
+		t.Fatalf("siklus 3 calls = %d, mau 32", calls)
+	}
+	rec31, _ := st.GetPushedTransaction("TX-BURST-31")
+	if rec31 == nil || rec31.Status != TxStatusPending {
+		t.Fatalf("TX-BURST-31 setelah 429 kedua = %+v, mau tetap pending", rec31)
+	}
+
+	// Siklus 4 di +5s (masih dalam backoff 4s dari t=3s): tidak boleh memanggil backend.
+	curNow = baseNow.Add(5 * time.Second)
+	w.RunCycle(context.Background())
+	if calls != 32 {
+		t.Fatalf("selama backoff 4s calls = %d, mau tetap 32", calls)
+	}
+
+	// Siklus 5 setelah backoff 4s (+8s), backend pulih 200 -> sisa antrean terkirim.
+	mu.Lock()
+	rateLimitActive = false
+	mu.Unlock()
+	curNow = baseNow.Add(8 * time.Second)
+	w.RunCycle(context.Background())
+	if calls != 34 {
+		t.Fatalf("siklus 5 calls = %d, mau 34", calls)
+	}
+	for _, id := range []string{"TX-BURST-31", "TX-BURST-32"} {
+		rec, _ := st.GetPushedTransaction(id)
+		if rec == nil || rec.Status != TxStatusPushed {
+			t.Fatalf("%s setelah pulih = %+v, mau pushed", id, rec)
+		}
+	}
+	if h := w.Health(); h.PendingQueueCount != 0 || !h.Healthy || h.PushStatus != WorkerStatusOK {
+		t.Fatalf("health setelah pulih = %+v, mau pending=0 healthy=true status=ok", h)
+	}
+}
+
+func TestMutatedAtWajibOffsetTimezone(t *testing.T) {
+	muts := []types.Mutasi{
+		{TransactionID: "TX-NO-TZ", Amount: 10000, TransactedAt: "2026-12-30T10:05:00", PaymentType: "QRIS", Status: "settlement"},
+		{TransactionID: "TX-OFFSET", Amount: 11000, TransactedAt: "2026-12-30T10:05:10+07:00", PaymentType: "QRIS", Status: "capture"},
+		{TransactionID: "TX-UTC", Amount: 12000, TransactedAt: "2026-12-30T03:05:20Z", PaymentType: "QRIS", Status: "settlement"},
+	}
+
+	got := FilterAndDedupeQRIS(muts)
+	if len(got) != 2 {
+		t.Fatalf("filtered = %d (%+v), mau 2 (tanpa offset ditolak)", len(got), got)
+	}
+	if got[0].TransactionID != "TX-OFFSET" || got[0].TransactedAt != "2026-12-30T10:05:10+07:00" {
+		t.Fatalf("got[0] = %+v, mau TX-OFFSET dengan +07:00", got[0])
+	}
+	if got[1].TransactionID != "TX-UTC" || got[1].TransactedAt != "2026-12-30T03:05:20Z" {
+		t.Fatalf("got[1] = %+v, mau TX-UTC dengan Z", got[1])
+	}
+
+	now := time.Date(2026, 12, 30, 3, 5, 30, 0, time.UTC)
+	dir := writeMockMutationsFile(t, `[
+		{"transaction_id":"TX-NO-TZ","amount":10000,"transacted_at":"2026-12-30T10:05:00","source":"mock","status":"settlement","payment_type":"QRIS"},
+		{"transaction_id":"TX-OFFSET","amount":11000,"transacted_at":"2026-12-30T10:05:10+07:00","source":"mock","status":"capture","payment_type":"QRIS"}
+	]`)
+	var sent []NotificationPayload
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p NotificationPayload
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		sent = append(sent, p)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+
+	w := NewWorker(store.NewMemoryStore(), "mock", dir, gobiz.Config{}, RuntimeConfig{
+		Enabled: true, BaseURL: backend.URL, DeviceToken: "tdt_test", MaxSkewSeconds: 300,
+	})
+	w.nowFn = func() time.Time { return now }
+	w.RunCycle(context.Background())
+
+	if len(sent) != 1 || sent[0].ProviderReference != "TX-OFFSET" || sent[0].MutatedAt != "2026-12-30T10:05:10+07:00" {
+		t.Fatalf("payload terkirim = %+v, mau hanya TX-OFFSET dengan offset +07:00", sent)
 	}
 }

@@ -55,7 +55,7 @@ Yang wajib diisi di `.env` (nilai lain boleh default dulu):
 | `PUSH_DEVICE_TOKEN` | Device token `tdt_...` untuk `POST /api/payment/notification` (bisa diubah runtime tanpa restart). |
 | `PUSH_INTERVAL_MS` | Interval polling sensor push dalam ms (default `3000`; min `1000`). |
 | `PUSH_MAX_SKEW_SECONDS` | Batas skew waktu transaksi ke backend dalam detik (default `300`; min `30`). |
-| `MUTATIONS_REQUIRE_AUTH` | Bila `true`, `GET /mutations` wajib `Bearer <POLLER_INTERNAL_TOKEN>` atau sesi login. |
+| `MUTATIONS_REQUIRE_AUTH` | Bila `true`, `GET /mutations` wajib `Bearer <POLLER_INTERNAL_TOKEN>` atau sesi login. **Wajib `true` bila `/mutations` diakses dari non-localhost** (mis. mode pull dari backend / reverse proxy / tunnel); default `false` hanya aman untuk bind `127.0.0.1`. |
 | `SOURCE` | `gobiz` untuk mutasi asli, `mock` untuk data dummy. |
 | `DATABASE_URL` | DSN Postgres (mis. `postgres://user:pass@localhost:5432/gopay_merchant`). Buat databasenya dulu. Tanpa ini, user/klaim/dedupe hanya di memori. |
 | `GOBIZ_SESSION_KEY` | Kunci enkripsi sesi GoBiz: base64 dari 32 byte acak. Cara buat (PowerShell): `[Convert]::ToBase64String((1..32 \| ForEach-Object { Get-Random -Maximum 256 }))` — atau lihat `.env.example`. |
@@ -211,7 +211,8 @@ curl -X POST http://127.0.0.1:3101/inquiry `
 ```
 
 Aturan: nominal diperlakukan **opaque** — wajib hanya `order_id`,
-`total_snapshot`, `status` (`PENDING`), dan timestamp; `price`/`fee`/`mdr`
+`total_snapshot`, `status` (`PENDING` atau `EXPIRED` dalam masa tenggang
+`created_at <= transacted_at <= grace_end_at`), dan timestamp; `price`/`fee`/`mdr`
 opsional dan tidak divalidasi ulang oleh poller (model fee 0,3% dan
 validasi 199..1999 tidak dipakai).
 Di mode gobiz tidak ada fallback mock: error GoBiz → 500.
@@ -328,8 +329,9 @@ dan mengirim setiap transaksi QRIS pemasukan ke satu endpoint backend:
   `status`, `source`).
 - **Balasan backend:** `200` berarti selesai (`settled:true`, `created:false`,
   atau `settled:false`) — jangan kirim ulang; `401` menghentikan push
-  dengan status `unauthorized` sampai token diganti; `4xx` lain dicatat
-  `rejected` tanpa retry; `5xx`/jaringan di-retry dengan backoff.
+  dengan status `unauthorized` sampai token diganti; `429` di-retry dengan
+  backoff; `422` dan `4xx` lain dicatat `rejected` tanpa retry;
+  `5xx`/jaringan di-retry dengan backoff.
 - **Kesiapan waktu:** transaksi yang melewati `PUSH_MAX_SKEW_SECONDS`
   (default `300` detik) dicatat sebagai `manual_backlog` tanpa retry loop.
 - **Yang dinonaktifkan:** wire loop lama (`/api/internal/topup/pending-orders`
@@ -423,14 +425,13 @@ internal/auth/       # user system: bcrypt, sesi cookie, rate limit,
 internal/config/     # konfigurasi server dari env
 internal/types/      # OrderPending, Mutasi, Proposal, AuditLogEntry
 internal/match/      # pencocokan murni + cek identitas MDR + backoff
-internal/mdr/        # fee, breakdown, kode unik crypto/rand
+internal/mdr/        # konstanta kode unik legacy + RandomUniqueCode (tanpa fee/breakdown)
 internal/gobiz/      # klien GoBiz + sesi terenkripsi (session_crypto.go)
                      #   + pagination + allowlist route
 internal/mock/       # loader file dummy data/
 internal/store/      # Store: MemoryStore + PostgresStore (GORM),
                      #   termasuk User, Session, PushedTransaction, PushCheckpoint
 internal/push/       # sensor GoBiz + pengirim mutasi QRIS push-only
-internal/reserve/    # (legacy POC — endpoint dinonaktifkan)
 internal/bridge/     # jembatan POC (mock, bukan endpoint asli)
 internal/wire/       # wiring ke backend + jeda loop
 internal/wirelog/    # log keputusan wire ke file
@@ -442,10 +443,12 @@ web/login.html       # halaman login
 data/                # orders.dummy.json + mutations.dummy.json (dummy)
 ```
 
-## Status verifikasi (2026-12-07)
+## Status verifikasi (2026-12-30)
 
-- User system + hardening + kontrak payload: `gofmt` bersih,
-  `go vet` 0, build Windows + Linux 0, `go test` **93 PASS / 0 FAIL**.
+- Checklist finalisasi push v0.2 (`429` retry backoff, `/inquiry` terima `EXPIRED`
+  dalam grace, hapus `FeeFor`/`BreakdownFor` & `internal/reserve`, hapus binary
+  `mitrain-gopay-server`, tes offset timezone `transacted_at`): `gofmt` bersih,
+  `go vet` 0, build Windows + Linux 0, `go test -v ./...` **105 PASS / 0 FAIL / 0 SKIP**.
 - Live di laptop: login GoBiz (OTP) + sesi terenkripsi, server
   port 3101, `/health` + `/mutations` terbuka, endpoint lain 401
   tanpa login, `/inquiry` + `/status` + `/auth/password` hidup

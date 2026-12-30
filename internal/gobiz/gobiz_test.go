@@ -274,6 +274,25 @@ func TestMapTransactionsItemTidakValidDilewati(t *testing.T) {
 	}
 }
 
+func TestMapGobizTransactedAtWajibOffsetTimezone(t *testing.T) {
+	muts, skipped := MapGobizTransactions(map[string]any{
+		"data": []any{
+			map[string]any{"transaction_id": "TX-NO-TZ", "amount": json.Number("1000000"), "transacted_at": "2026-12-30T10:15:00"},
+			map[string]any{"transaction_id": "TX-OFFSET", "amount": json.Number("1100000"), "transacted_at": "2026-12-30T10:15:00+07:00"},
+			map[string]any{"transaction_id": "TX-UTC", "amount": json.Number("1200000"), "transacted_at": "2026-12-30T03:15:00Z"},
+		},
+	})
+	if len(muts) != 2 || skipped != 1 {
+		t.Fatalf("offset timezone: muts=%d skipped=%d, mau 2 dan 1", len(muts), skipped)
+	}
+	if muts[0].TransactionID != "TX-OFFSET" || muts[0].TransactedAt != "2026-12-30T10:15:00+07:00" {
+		t.Fatalf("muts[0] = %+v, mau TX-OFFSET dengan +07:00", muts[0])
+	}
+	if muts[1].TransactionID != "TX-UTC" || muts[1].TransactedAt != "2026-12-30T03:15:00Z" {
+		t.Fatalf("muts[1] = %+v, mau TX-UTC dengan Z", muts[1])
+	}
+}
+
 func TestSessionSaveLoadTanpaHPOTP(t *testing.T) {
 	// DIPERBARUI (perubahan perilaku disengaja, kontrak §12/§5):
 	// file sesi kini WAJIB terenkripsi AES-256-GCM (kunci dari env

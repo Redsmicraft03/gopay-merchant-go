@@ -148,9 +148,10 @@ func bestNoMatchDecision(decisions []types.AuditLogEntry) (types.Reason, *bool) 
 }
 
 // handleInquiry adalah endpoint POST /inquiry (sinkron):
-// backend mengirim order + angka unik MDR (wajib 199-1999); poller
-// mengecek mutasi dan menjawab hasil match langsung.
-// ASUMSI (P1 & P3, belum dikunci lead): method/path/auth & mdr wajib.
+// backend mengirim order dengan nominal opaque; poller mengecek mutasi
+// dan menjawab hasil match langsung. Menerima status PENDING maupun
+// EXPIRED (dalam masa tenggang created_at <= transacted_at <= grace_end_at).
+// ASUMSI (P1 & P3, belum dikunci lead): method/path/auth.
 func (s *Server) handleInquiry(c fiber.Ctx) error {
 	token := s.cfg.PollerInternalToken
 	if token == "" {
@@ -193,10 +194,10 @@ func (s *Server) handleInquiry(c fiber.Ctx) error {
 			"detail": "price, fee, dan mdr (bila dikirim) tidak boleh negatif.",
 		})
 	}
-	if body.Status != "PENDING" {
+	if body.Status != OrderStatusPending && body.Status != OrderStatusExpired {
 		return c.Status(400).JSON(fiber.Map{
 			"error":  "input-tidak-valid",
-			"detail": "status harus PENDING.",
+			"detail": "status harus PENDING atau EXPIRED.",
 		})
 	}
 	createdAt, err := parseRFC3339Time(body.CreatedAt)
@@ -252,13 +253,17 @@ func (s *Server) handleInquiry(c fiber.Ctx) error {
 		}
 	}
 
+	// /inquiry sudah memvalidasi status PENDING/EXPIRED di atas; match.MatchOrders
+	// hanya mengevaluasi order dengan Status PENDING, sehingga kita teruskan
+	// sebagai PENDING agar evaluasi jendela created_at <= transacted_at <= grace_end_at
+	// tetap berlaku untuk order EXPIRED dalam masa tenggang.
 	order := types.OrderPending{
 		OrderID:       body.OrderID,
 		TotalSnapshot: *body.TotalSnapshot,
 		CreatedAt:     body.CreatedAt,
 		ExpiryAt:      body.ExpiryAt,
 		GraceEndAt:    body.GraceEndAt,
-		Status:        body.Status,
+		Status:        OrderStatusPending,
 	}
 
 	s.mu.Lock()
@@ -303,7 +308,7 @@ func (s *Server) handleInquiry(c fiber.Ctx) error {
 
 	reason, mdrCocok := bestNoMatchDecision(result.Decisions)
 	orderStatus := OrderStatusPending
-	if time.Now().UTC().After(graceEnd) {
+	if body.Status == OrderStatusExpired || time.Now().UTC().After(graceEnd) {
 		orderStatus = OrderStatusExpired
 		if reason == types.ReasonNoMatch {
 			reason = types.ReasonExpired
