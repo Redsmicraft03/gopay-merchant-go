@@ -56,6 +56,9 @@ Yang wajib diisi di `.env` (nilai lain boleh default dulu):
 | `PUSH_INTERVAL_MS` | Interval polling sensor push dalam ms (default `3000`; min `1000`). |
 | `PUSH_MAX_SKEW_SECONDS` | Batas skew waktu transaksi ke backend dalam detik (default `300`; min `30`). |
 | `MUTATIONS_REQUIRE_AUTH` | Bila `true`, `GET /mutations` wajib `Bearer <POLLER_INTERNAL_TOKEN>` atau sesi login. **Wajib `true` bila `/mutations` diakses dari non-localhost** (mis. mode pull dari backend / reverse proxy / tunnel); default `false` hanya aman untuk bind `127.0.0.1`. |
+| `QRIS_DYNAMIC_TOKEN` | Token mesin Bearer terpisah khusus untuk endpoint `/qris/dynamic*`. Kosong → endpoint membalas `500 QRIS_NOT_CONFIGURED`. |
+| `QRIS_STATIC_PAYLOAD` | Payload QRIS statis merchant (EMVCo valid, berakhiran CRC-16 Tag `63`) untuk konversi static-to-dynamic. Kosong/tidak valid → `503 QRIS_NOT_CONFIGURED`. Tidak pernah dikirim ke `/ui/config` atau log. |
+| `QRIS_DYNAMIC_MAX_TTL_SECONDS` | Batas maksimum masa berlaku `expires_at` QRIS dinamis dalam detik (default `86400` = 24 jam). |
 | `SOURCE` | `gobiz` untuk mutasi asli, `mock` untuk data dummy. |
 | `DATABASE_URL` | DSN Postgres (mis. `postgres://user:pass@localhost:5432/gopay_merchant`). Buat databasenya dulu. Tanpa ini, user/klaim/dedupe hanya di memori. |
 | `GOBIZ_SESSION_KEY` | Kunci enkripsi sesi GoBiz: base64 dari 32 byte acak. Cara buat (PowerShell): `[Convert]::ToBase64String((1..32 \| ForEach-Object { Get-Random -Maximum 256 }))` — atau lihat `.env.example`. |
@@ -244,6 +247,7 @@ berlaku lagi. Jangan menaruh kredensial baru atau lama di log/commit.
 | `BRIDGE_INTERNAL_TOKEN` | Ganti nilai di `.env` poller **dan** di konfigurasi backend → restart backend lalu server poller. | Token lama langsung ditolak di kedua sisi. |
 | `NOTIFY_PUSH_TOKEN` | Ganti nilai di `.env` → restart server → perbarui token push di backend. | Push dengan token lama langsung ditolak `401` (bila kosong di server, `/notify-order` menjawab `500`). |
 | Password user dashboard | Lewat API: `POST /auth/password` `{old_password, new_password}` (user login sendiri); atau lewat CLI operator: `go run ./cmd/user passwd --username <nama>`. | **Semua sesi user itu dan token step-up-nya langsung dicabut** (`401` di request berikutnya); login dengan password lama ditolak `401`. |
+| `QRIS_DYNAMIC_TOKEN` | Ganti env `QRIS_DYNAMIC_TOKEN` → restart server; perbarui juga di backend pemanggil `/qris/dynamic*`. | Token lama langsung ditolak `401`. |
 | Sesi login user | `POST /auth/logout`, `POST /auth/users/:id/disable` (admin), atau ganti password user. | Sesi yang dicabut langsung ditolak `401`. |
 | Sesi GoBiz | Revoke resmi masih pertanyaan terbuka (belum dikunci lead). Jalan darurat: putar `GOBIZ_SESSION_KEY` → restart → login ulang OTP (`cmd/login`). | Salinan file `.gobiz-session.json` lama tidak lagi bisa didekripsi server. |
 | Password `DATABASE_URL` | Ubah password role di Postgres, perbarui `DATABASE_URL` di `.env`, lalu restart server. | Koneksi lama terputus sampai server restart dengan DSN baru. |
@@ -310,7 +314,9 @@ token yang bisa dibaca.
   runtime): `GET /merchant-analytics/v2/merchants/transactions`,
   `POST /goid/login/request`, `POST /goid/token` (verifikasi OTP +
   refresh berbagi path ini), `GET /goresto/v5/public/users/config`.
-  Tidak ada tulis / QR dinamis ke GoBiz — tetap QRIS statis.
+  Tidak ada tulis / pembuatan QR ke API GoBiz — endpoint QRIS dinamis
+  (`/qris/dynamic`) bekerja lokal lewat konversi EMVCo dari
+  `QRIS_STATIC_PAYLOAD` tanpa menambah route GoBiz.
   Bila sesi GoBiz bocor, cara revoke resmi masih pertanyaan terbuka
   (belum dikunci lead); jalan darurat sementara adalah memutar
   `GOBIZ_SESSION_KEY` agar salinan file sesi lama tidak terbaca.
@@ -341,6 +347,46 @@ Sebaliknya, backend juga bisa membangunkan sensor lewat
 `POST /notify-order` di server ini (wajib header
 `Authorization: Bearer <NOTIFY_PUSH_TOKEN>`).
 
+## Kontrak QRIS dinamis (EMVCo static-to-dynamic)
+
+Endpoint ini mengonversi `QRIS_STATIC_PAYLOAD` (disimpan server-side di env)
+menjadi payload QRIS dinamis dengan nominal tertanam (Tag `01` → `12`,
+Tag `54` = integer rupiah `amount`, Tag `63` = CRC-16/CCITT-FALSE baru),
+tanpa menambah route ke allowlist GoBiz.
+
+- **Auth (semua endpoint `/qris/dynamic*`):** header
+  `Authorization: Bearer <QRIS_DYNAMIC_TOKEN>`. Token kosong di server →
+  `500 QRIS_NOT_CONFIGURED`; token hilang/salah → `401 UNAUTHORIZED`.
+- **`POST /qris/dynamic`:**
+  - Request JSON: `{ "order_id": "...", "amount": 25099, "expires_at": "2027-01-01T10:15:00Z" }`.
+    `order_id` wajib (maks 128 karakter); `amount` wajib integer rupiah `> 0`
+    maks 13 digit (diperlakukan **opaque**, tidak dihitung ulang); `expires_at`
+    wajib timestamp RFC3339 (di-clamp ke `QRIS_DYNAMIC_MAX_TTL_SECONDS`, default `86400` detik).
+  - Respons `200 OK`: `{ "payload": "000201010212...", "reference": "qris_...", "expires_at": "..." }`.
+  - Bila `QRIS_STATIC_PAYLOAD` kosong atau tidak valid (EMVCo/CRC gagal) → `503 QRIS_NOT_CONFIGURED`.
+- **Idempotensi per `order_id` (tabel `dynamic_qrs`, terpisah dari DB backend):**
+  - Record masih `ACTIVE` dengan `expires_at > now` dan `amount` sama → `200 OK` mengembalikan `payload`, `reference`, dan `expires_at` yang sama.
+  - `order_id` sama tetapi `amount` berbeda → `409 ORDER_AMOUNT_CONFLICT`.
+  - Record sudah `CANCELLED` → `409 QR_CANCELLED`.
+  - Record sudah `EXPIRED`: jika request `expires_at > now` (nominal sama) → regenerasi `reference` baru (`200 OK`); jika `expires_at <= now` → `410 QR_EXPIRED`.
+  - Order baru dengan `expires_at <= now` → `400 EXPIRES_AT_IN_PAST`.
+- **`GET /qris/dynamic/:reference`:** mengembalikan `{ reference, order_id, amount, status, expires_at, created_at, cancelled_at? }` dengan `status` ∈ `ACTIVE` | `EXPIRED` | `CANCELLED` (otomatis berubah ke `EXPIRED` bila lewat `expires_at`). Tidak ada → `404 QR_NOT_FOUND`.
+- **`POST /qris/dynamic/:reference/cancel`:** menandai record `ACTIVE` menjadi `CANCELLED` (`200 OK`, idempotent bila sudah `CANCELLED`). Bila sudah `EXPIRED` → `409 QR_EXPIRED`; tidak ada → `404 QR_NOT_FOUND`.
+- **Format error (flat JSON):** `{ "error": "...", "code": "...", "message": "..." }`.
+  Kode error: `QRIS_NOT_CONFIGURED`, `UNAUTHORIZED`, `INVALID_REQUEST`,
+  `INVALID_ORDER_ID`, `INVALID_AMOUNT`, `INVALID_EXPIRES_AT`,
+  `EXPIRES_AT_IN_PAST`, `ORDER_AMOUNT_CONFLICT`, `QR_CANCELLED`,
+  `QR_EXPIRED`, `QR_NOT_FOUND`.
+- **Batas jujur:**
+  - Aplikasi pembayar mengunci nominal final sesuai `amount` (bukan open amount),
+    dan pembayaran masuk ke merchant GoBiz yang sama lalu dikirim otomatis
+    lewat sensor push `POST /api/payment/notification`.
+  - Karena tidak ada pembuatan invoice server-side di switching QRIS / PSP,
+    **`expires_at` dan single-use tidak ditolak di dalam aplikasi pembayar**
+    (mis. bila screenshot QR di-scan ulang atau melewati batas waktu).
+    Penegakan expiry dan pencegahan kredit ganda dilakukan di level API,
+    tampilan frontend, serta dedupe `providerReference` / status order di backend.
+
 ## Endpoint server ini
 
 Server hanya mendengarkan di `127.0.0.1` (bind localhost).
@@ -362,6 +408,9 @@ Jangan expose port ini ke jaringan tanpa auth tambahan.
 | `POST /inquiry` | Inquiry sinkron (nominal opaque, `price`/`fee`/`mdr` opsional): wajib `Authorization: Bearer <POLLER_INTERNAL_TOKEN>`. |
 | `GET /status` | Check status order: wajib `Authorization: Bearer <POLLER_INTERNAL_TOKEN>` atau sesi login; query `order_id` wajib, `transaction_id` opsional. |
 | `POST /notify-order` | Push order baru dari backend — hanya membangunkan wire loop (wajib `Authorization: Bearer <NOTIFY_PUSH_TOKEN>`). |
+| `POST /qris/dynamic` | Generate payload QRIS dinamis (EMVCo static-to-dynamic, nominal opaque dari backend, idempotent per `order_id`; wajib `Authorization: Bearer <QRIS_DYNAMIC_TOKEN>`). |
+| `GET /qris/dynamic/:reference` | Cek status record QRIS dinamis (`ACTIVE`, `EXPIRED`, `CANCELLED`; wajib `Authorization: Bearer <QRIS_DYNAMIC_TOKEN>`). |
+| `POST /qris/dynamic/:reference/cancel` | Batalkan record QRIS dinamis aktif (idempotent; wajib `Authorization: Bearer <QRIS_DYNAMIC_TOKEN>`). |
 | `POST /auth/login` | Login username + password → cookie sesi `gopay_session`. |
 | `POST /auth/logout` | Logout (hapus sesi server + bersihkan cookie). |
 | `GET /auth/me` | User dari sesi saat ini (wajib login). |
@@ -429,8 +478,9 @@ internal/mdr/        # konstanta kode unik legacy + RandomUniqueCode (tanpa fee/
 internal/gobiz/      # klien GoBiz + sesi terenkripsi (session_crypto.go)
                      #   + pagination + allowlist route
 internal/mock/       # loader file dummy data/
+internal/qris/       # konversi EMVCo QRIS static-to-dynamic + CRC-16/CCITT-FALSE
 internal/store/      # Store: MemoryStore + PostgresStore (GORM),
-                     #   termasuk User, Session, PushedTransaction, PushCheckpoint
+                     #   termasuk User, Session, PushedTransaction, PushCheckpoint, DynamicQR
 internal/push/       # sensor GoBiz + pengirim mutasi QRIS push-only
 internal/bridge/     # jembatan POC (mock, bukan endpoint asli)
 internal/wire/       # wiring ke backend + jeda loop
@@ -438,17 +488,20 @@ internal/wirelog/    # log keputusan wire ke file
 internal/server/     # aplikasi Fiber + handler + siklus poller
                      #   + handler auth (auth_handlers.go)
                      #   + handler inquiry/status (payload_handlers.go)
+                     #   + handler QRIS dinamis (qris_handlers.go)
 web/ui.html          # dashboard poller
 web/login.html       # halaman login
 data/                # orders.dummy.json + mutations.dummy.json (dummy)
 ```
 
-## Status verifikasi (2026-12-30)
+## Status verifikasi (2027-01-01)
 
-- Checklist finalisasi push v0.2 (`429` retry backoff, `/inquiry` terima `EXPIRED`
-  dalam grace, hapus `FeeFor`/`BreakdownFor` & `internal/reserve`, hapus binary
-  `mitrain-gopay-server`, tes offset timezone `transacted_at`): `gofmt` bersih,
-  `go vet` 0, build Windows + Linux 0, `go test -v ./...` **105 PASS / 0 FAIL / 0 SKIP**.
+- Endpoint QRIS dinamis EMVCo static-to-dynamic (`POST /qris/dynamic`,
+  `GET /qris/dynamic/:reference`, `POST /qris/dynamic/:reference/cancel`,
+  paket `internal/qris`, model `DynamicQR` di `internal/store`):
+  `gofmt` bersih, `go vet` 0, `go build` 0 (Windows + Linux),
+  `go test -v ./...` **115 PASS / 0 FAIL / 0 SKIP**.
+- Sebelumnya (2026-12-30), checklist finalisasi push v0.2: **105 PASS / 0 FAIL / 0 SKIP**.
 - Live di laptop: login GoBiz (OTP) + sesi terenkripsi, server
   port 3101, `/health` + `/mutations` terbuka, endpoint lain 401
   tanpa login, `/inquiry` + `/status` + `/auth/password` hidup

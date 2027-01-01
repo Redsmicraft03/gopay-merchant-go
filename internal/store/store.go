@@ -120,6 +120,22 @@ type PushCheckpoint struct {
 	UpdatedAt        time.Time `gorm:"not null" json:"updated_at"`
 }
 
+// --- QRIS Dinamis EMVCo static-to-dynamic (docs/contracts/qris-dynamic.md) ---
+
+// DynamicQR menyimpan record payload QRIS dinamis per order_id untuk
+// idempotensi, cek status, dan cancel.
+type DynamicQR struct {
+	OrderID     string     `gorm:"primaryKey" json:"order_id"`
+	Reference   string     `gorm:"uniqueIndex;not null" json:"reference"`
+	Amount      int64      `gorm:"not null" json:"amount"`
+	Payload     string     `gorm:"not null" json:"payload"`
+	Status      string     `gorm:"not null;index" json:"status"`
+	ExpiresAt   time.Time  `gorm:"not null" json:"expires_at"`
+	CreatedAt   time.Time  `gorm:"not null" json:"created_at"`
+	UpdatedAt   time.Time  `gorm:"not null" json:"updated_at"`
+	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
+}
+
 // Store adalah antarmuka store yang dipakai reserve dan server.
 // Implementasinya: MemoryStore (tes/demo) atau PostgresStore (produksi).
 type Store interface {
@@ -153,6 +169,10 @@ type Store interface {
 	CountPushedTransactionsByStatus(status string) (int64, error)
 	GetPushCheckpoint(key string) (*PushCheckpoint, error)
 	SavePushCheckpoint(cp *PushCheckpoint) error
+	// --- QRIS Dinamis ---
+	GetDynamicQRByOrderID(orderID string) (*DynamicQR, error)
+	GetDynamicQRByReference(reference string) (*DynamicQR, error)
+	UpsertDynamicQR(qr *DynamicQR) error
 	Close() error
 }
 
@@ -162,26 +182,30 @@ type Store interface {
 // server bila DATABASE_URL kosong dalam mode demo. Klaim/reservasi
 // HILANG saat proses restart — jangan pakai ini di produksi.
 type MemoryStore struct {
-	mu           sync.Mutex
-	reservations map[string]*Reservation
-	claims       map[string]*Claim
-	usersByID    map[string]*User
-	usersByName  map[string]*User
-	sessions     map[string]*Session
-	pushedTxs    map[string]*PushedTransaction
-	checkpoints  map[string]*PushCheckpoint
+	mu               sync.Mutex
+	reservations     map[string]*Reservation
+	claims           map[string]*Claim
+	usersByID        map[string]*User
+	usersByName      map[string]*User
+	sessions         map[string]*Session
+	pushedTxs        map[string]*PushedTransaction
+	checkpoints      map[string]*PushCheckpoint
+	dynamicQRByOrder map[string]*DynamicQR
+	dynamicQRByRef   map[string]*DynamicQR
 }
 
 // NewMemoryStore membuat MemoryStore kosong.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		reservations: make(map[string]*Reservation),
-		claims:       make(map[string]*Claim),
-		usersByID:    make(map[string]*User),
-		usersByName:  make(map[string]*User),
-		sessions:     make(map[string]*Session),
-		pushedTxs:    make(map[string]*PushedTransaction),
-		checkpoints:  make(map[string]*PushCheckpoint),
+		reservations:     make(map[string]*Reservation),
+		claims:           make(map[string]*Claim),
+		usersByID:        make(map[string]*User),
+		usersByName:      make(map[string]*User),
+		sessions:         make(map[string]*Session),
+		pushedTxs:        make(map[string]*PushedTransaction),
+		checkpoints:      make(map[string]*PushCheckpoint),
+		dynamicQRByOrder: make(map[string]*DynamicQR),
+		dynamicQRByRef:   make(map[string]*DynamicQR),
 	}
 }
 
@@ -498,6 +522,53 @@ func (s *MemoryStore) SavePushCheckpoint(cp *PushCheckpoint) error {
 	return nil
 }
 
+// ---------- QRIS Dinamis (MemoryStore) ----------
+
+func copyDynamicQR(qr *DynamicQR) *DynamicQR {
+	if qr == nil {
+		return nil
+	}
+	c := *qr
+	if qr.CancelledAt != nil {
+		t := *qr.CancelledAt
+		c.CancelledAt = &t
+	}
+	return &c
+}
+
+func (s *MemoryStore) GetDynamicQRByOrderID(orderID string) (*DynamicQR, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return copyDynamicQR(s.dynamicQRByOrder[orderID]), nil
+}
+
+func (s *MemoryStore) GetDynamicQRByReference(reference string) (*DynamicQR, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return copyDynamicQR(s.dynamicQRByRef[reference]), nil
+}
+
+func (s *MemoryStore) UpsertDynamicQR(qr *DynamicQR) error {
+	if qr == nil || qr.OrderID == "" || qr.Reference == "" {
+		return errors.New("order_id dan reference tidak boleh kosong")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dynamicQRByOrder == nil {
+		s.dynamicQRByOrder = make(map[string]*DynamicQR)
+	}
+	if s.dynamicQRByRef == nil {
+		s.dynamicQRByRef = make(map[string]*DynamicQR)
+	}
+	if prev, ok := s.dynamicQRByOrder[qr.OrderID]; ok && prev.Reference != qr.Reference {
+		delete(s.dynamicQRByRef, prev.Reference)
+	}
+	cp := copyDynamicQR(qr)
+	s.dynamicQRByOrder[qr.OrderID] = cp
+	s.dynamicQRByRef[qr.Reference] = cp
+	return nil
+}
+
 // ---------- PostgresStore ----------
 
 // PostgresStore adalah store GORM + Postgres. Buka dengan
@@ -516,7 +587,7 @@ func OpenPostgres(dsn string) (*PostgresStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := db.AutoMigrate(&Reservation{}, &Claim{}, &User{}, &Session{}, &PushedTransaction{}, &PushCheckpoint{}); err != nil {
+	if err := db.AutoMigrate(&Reservation{}, &Claim{}, &User{}, &Session{}, &PushedTransaction{}, &PushCheckpoint{}, &DynamicQR{}); err != nil {
 		return nil, err
 	}
 	return &PostgresStore{db: db}, nil
@@ -767,4 +838,37 @@ func (s *PostgresStore) SavePushCheckpoint(cp *PushCheckpoint) error {
 		return errors.New("checkpoint key tidak boleh kosong")
 	}
 	return s.db.Save(cp).Error
+}
+
+// ---------- QRIS Dinamis (PostgresStore) ----------
+
+func (s *PostgresStore) GetDynamicQRByOrderID(orderID string) (*DynamicQR, error) {
+	var qr DynamicQR
+	err := s.db.First(&qr, "order_id = ?", orderID).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &qr, nil
+}
+
+func (s *PostgresStore) GetDynamicQRByReference(reference string) (*DynamicQR, error) {
+	var qr DynamicQR
+	err := s.db.First(&qr, "reference = ?", reference).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &qr, nil
+}
+
+func (s *PostgresStore) UpsertDynamicQR(qr *DynamicQR) error {
+	if qr == nil || qr.OrderID == "" || qr.Reference == "" {
+		return errors.New("order_id dan reference tidak boleh kosong")
+	}
+	return s.db.Save(qr).Error
 }

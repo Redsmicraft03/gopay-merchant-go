@@ -184,3 +184,61 @@ func TestMemoryStorePushDedupeDanCheckpoint(t *testing.T) {
 		t.Fatalf("GetPushCheckpoint = %+v err = %v", gotCP, err)
 	}
 }
+
+func TestMemoryStoreDynamicQR(t *testing.T) {
+	st := NewMemoryStore()
+	now := time.Now().UTC().Truncate(time.Second)
+	exp := now.Add(15 * time.Minute)
+	qr := &DynamicQR{
+		OrderID:   "ORD-QR-1",
+		Reference: "qris_ref1",
+		Amount:    25099,
+		Payload:   "000201010212...",
+		Status:    "ACTIVE",
+		ExpiresAt: exp,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := st.UpsertDynamicQR(qr); err != nil {
+		t.Fatalf("UpsertDynamicQR: %v", err)
+	}
+	gotByOrder, err := st.GetDynamicQRByOrderID("ORD-QR-1")
+	if err != nil || gotByOrder == nil || gotByOrder.Reference != "qris_ref1" {
+		t.Fatalf("GetDynamicQRByOrderID = %+v err = %v", gotByOrder, err)
+	}
+	gotByRef, err := st.GetDynamicQRByReference("qris_ref1")
+	if err != nil || gotByRef == nil || gotByRef.Amount != 25099 {
+		t.Fatalf("GetDynamicQRByReference = %+v err = %v", gotByRef, err)
+	}
+	// Regenerasi reference untuk order_id yang sama menghapus index reference lama.
+	qr2 := &DynamicQR{
+		OrderID:   "ORD-QR-1",
+		Reference: "qris_ref2",
+		Amount:    25099,
+		Payload:   "000201010212...v2",
+		Status:    "ACTIVE",
+		ExpiresAt: exp.Add(15 * time.Minute),
+		CreatedAt: now,
+		UpdatedAt: now.Add(time.Minute),
+	}
+	if err := st.UpsertDynamicQR(qr2); err != nil {
+		t.Fatalf("UpsertDynamicQR v2: %v", err)
+	}
+	if old, _ := st.GetDynamicQRByReference("qris_ref1"); old != nil {
+		t.Fatalf("reference lama harus terhapus saat order_id diregenerasi, dapat %+v", old)
+	}
+	if cur, _ := st.GetDynamicQRByReference("qris_ref2"); cur == nil || cur.OrderID != "ORD-QR-1" {
+		t.Fatalf("reference baru tidak ditemukan: %+v", cur)
+	}
+	// Pastikan defensive copy untuk CancelledAt.
+	cancelledAt := now.Add(2 * time.Minute)
+	qr2.Status = "CANCELLED"
+	qr2.CancelledAt = &cancelledAt
+	if err := st.UpsertDynamicQR(qr2); err != nil {
+		t.Fatalf("UpsertDynamicQR cancelled: %v", err)
+	}
+	gotCancelled, _ := st.GetDynamicQRByOrderID("ORD-QR-1")
+	if gotCancelled == nil || gotCancelled.CancelledAt == nil || !gotCancelled.CancelledAt.Equal(cancelledAt) {
+		t.Fatalf("CancelledAt tidak tersimpan dengan benar: %+v", gotCancelled)
+	}
+}

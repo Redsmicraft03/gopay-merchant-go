@@ -57,6 +57,10 @@ type ServerConfig struct {
 	PushIntervalMs       int64
 	PushMaxSkewSeconds   int64
 	MutationsRequireAuth bool
+	// --- QRIS Dinamis EMVCo static-to-dynamic (docs/contracts/qris-dynamic.md) ---
+	QRISStaticPayload        string // Tidak pernah dikirim ke response/log.
+	QRISDynamicToken         string // Token mesin Bearer khusus endpoint /qris/dynamic*.
+	QRISDynamicMaxTTLSeconds int64
 }
 
 func envOr(key, def string) string {
@@ -106,16 +110,19 @@ func LoadServerConfig() ServerConfig {
 		DatabaseURL:         os.Getenv("DATABASE_URL"),
 		UIPath:              envOr("UI_PATH", "web/ui.html"),
 		// ASUMSI (Q2, belum dikunci lead): sesi 12 jam.
-		SessionTTL:           envDuration("SESSION_TTL", 12*time.Hour),
-		SessionCookieSecure:  strings.TrimSpace(os.Getenv("SESSION_COOKIE_SECURE")) == "true",
-		AppURL:               envOr("APP_URL", "http://127.0.0.1:3101"),
-		NotifyPushToken:      os.Getenv("NOTIFY_PUSH_TOKEN"),
-		PushEnabled:          strings.TrimSpace(os.Getenv("PUSH_ENABLED")) == "true",
-		PushBackendBaseURL:   envOr("PUSH_BACKEND_BASE_URL", envOr("BACKEND_BASE_URL", "http://localhost:8080")),
-		PushDeviceToken:      strings.TrimSpace(os.Getenv("PUSH_DEVICE_TOKEN")),
-		PushIntervalMs:       envInt("PUSH_INTERVAL_MS", 3000),
-		PushMaxSkewSeconds:   envInt("PUSH_MAX_SKEW_SECONDS", 300),
-		MutationsRequireAuth: strings.TrimSpace(os.Getenv("MUTATIONS_REQUIRE_AUTH")) == "true",
+		SessionTTL:               envDuration("SESSION_TTL", 12*time.Hour),
+		SessionCookieSecure:      strings.TrimSpace(os.Getenv("SESSION_COOKIE_SECURE")) == "true",
+		AppURL:                   envOr("APP_URL", "http://127.0.0.1:3101"),
+		NotifyPushToken:          os.Getenv("NOTIFY_PUSH_TOKEN"),
+		PushEnabled:              strings.TrimSpace(os.Getenv("PUSH_ENABLED")) == "true",
+		PushBackendBaseURL:       envOr("PUSH_BACKEND_BASE_URL", envOr("BACKEND_BASE_URL", "http://localhost:8080")),
+		PushDeviceToken:          strings.TrimSpace(os.Getenv("PUSH_DEVICE_TOKEN")),
+		PushIntervalMs:           envInt("PUSH_INTERVAL_MS", 3000),
+		PushMaxSkewSeconds:       envInt("PUSH_MAX_SKEW_SECONDS", 300),
+		MutationsRequireAuth:     strings.TrimSpace(os.Getenv("MUTATIONS_REQUIRE_AUTH")) == "true",
+		QRISStaticPayload:        strings.TrimSpace(os.Getenv("QRIS_STATIC_PAYLOAD")),
+		QRISDynamicToken:         strings.TrimSpace(os.Getenv("QRIS_DYNAMIC_TOKEN")),
+		QRISDynamicMaxTTLSeconds: envInt("QRIS_DYNAMIC_MAX_TTL_SECONDS", 86400),
 	}
 }
 

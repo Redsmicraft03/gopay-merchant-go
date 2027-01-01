@@ -142,6 +142,8 @@ type Server struct {
 	// bila loop internal jalan. Nil = loop internal tidak jalan.
 	wireWake   chan struct{}
 	pushWorker *push.Worker
+	qrisMu     sync.Mutex
+	nowFn      func() time.Time
 }
 
 // PushWorker mengembalikan worker push notification milik server.
@@ -207,6 +209,9 @@ func NewServer(cfg config.ServerConfig, st store.Store) *Server {
 	app.Post("/inquiry", s.handleInquiry)
 	app.Get("/status", s.handleStatus)
 	app.Post("/notify-order", s.handleNotifyOrder)
+	app.Post("/qris/dynamic", s.handleCreateDynamicQR)
+	app.Get("/qris/dynamic/:reference", s.handleGetDynamicQR)
+	app.Post("/qris/dynamic/:reference/cancel", s.handleCancelDynamicQR)
 	// Wajib sesi login (admin + viewer).
 	requireAuth := s.auth.RequireAuth
 	app.Get("/auth/me", requireAuth, s.handleMe)
@@ -228,7 +233,7 @@ func NewServer(cfg config.ServerConfig, st store.Store) *Server {
 	app.Use(func(c fiber.Ctx) error {
 		return c.Status(404).JSON(fiber.Map{
 			"error": "not-found",
-			"note":  "Endpoint yang tersedia: GET / (UI, wajib login), GET /login, GET /health, GET /proposals (wajib login), GET /audit (wajib login), GET /mutations, GET /ui/config (wajib login), POST /ui/config (admin + step-up), GET /notified-orders (wajib login), POST /inquiry (token mesin), GET /status (token mesin / sesi login), POST /notify-order (token push), POST /auth/login, POST /auth/logout, GET /auth/me (wajib login), POST /auth/confirm (wajib login), POST /auth/password (wajib login), GET /auth/users (admin), POST /auth/users (admin + step-up), POST /auth/users/:id/disable (admin + step-up).",
+			"note":  "Endpoint yang tersedia: GET / (UI, wajib login), GET /login, GET /health, GET /proposals (wajib login), GET /audit (wajib login), GET /mutations, GET /ui/config (wajib login), POST /ui/config (admin + step-up), GET /notified-orders (wajib login), POST /inquiry (token mesin), GET /status (token mesin / sesi login), POST /notify-order (token push), POST /qris/dynamic (token mesin), GET /qris/dynamic/:reference (token mesin), POST /qris/dynamic/:reference/cancel (token mesin), POST /auth/login, POST /auth/logout, GET /auth/me (wajib login), POST /auth/confirm (wajib login), POST /auth/password (wajib login), GET /auth/users (admin), POST /auth/users (admin + step-up), POST /auth/users/:id/disable (admin + step-up).",
 		})
 	})
 	s.app = app
@@ -696,18 +701,19 @@ func (s *Server) uiConfigPayload() fiber.Map {
 			}
 			return s.cfg.Source
 		}(),
-		"port":                   s.cfg.Port,
-		"poll_interval_ms":       s.cfg.PollIntervalMs,
-		"poll_enabled":           s.cfg.PollEnabled,
-		"db_configured":          s.cfg.DatabaseURL != "",
-		"session_file_exists":    config.SessionFileExists(s.cfg.Gobiz),
-		"mutations_require_auth": s.cfg.MutationsRequireAuth,
-		"push_enabled":           pub.Enabled,
-		"push_base_url":          pub.BaseURL,
-		"push_token_configured":  pub.DeviceTokenPresent,
-		"push_interval_ms":       pub.IntervalMs,
-		"push_max_skew_seconds":  pub.MaxSkewSeconds,
-		"note":                   "Hanya nilai aman (tanpa device token / sesi GoBiz). Config push bisa diubah runtime via POST /ui/config.",
+		"port":                    s.cfg.Port,
+		"poll_interval_ms":        s.cfg.PollIntervalMs,
+		"poll_enabled":            s.cfg.PollEnabled,
+		"db_configured":           s.cfg.DatabaseURL != "",
+		"session_file_exists":     config.SessionFileExists(s.cfg.Gobiz),
+		"mutations_require_auth":  s.cfg.MutationsRequireAuth,
+		"push_enabled":            pub.Enabled,
+		"push_base_url":           pub.BaseURL,
+		"push_token_configured":   pub.DeviceTokenPresent,
+		"push_interval_ms":        pub.IntervalMs,
+		"push_max_skew_seconds":   pub.MaxSkewSeconds,
+		"qris_dynamic_configured": s.cfg.QRISStaticPayload != "" && s.cfg.QRISDynamicToken != "",
+		"note":                    "Hanya nilai aman (tanpa device token / sesi GoBiz / payload QRIS). Config push bisa diubah runtime via POST /ui/config.",
 	}
 }
 

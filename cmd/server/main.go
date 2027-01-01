@@ -90,7 +90,7 @@ func main() {
 	}()
 
 	log.Printf("[poller] %s v%s berjalan di http://%s", server.ServiceName, server.Version, srv.ListenAddr())
-	log.Print("[poller] GET / (UI) | GET /health | GET /proposals | GET /audit | GET /mutations | GET/POST /ui/config | POST /inquiry | GET /status — mode sensor QRIS push-only.")
+	log.Print("[poller] GET / (UI) | GET /health | GET /proposals | GET /audit | GET /mutations | GET/POST /ui/config | POST /inquiry | GET /status | POST /qris/dynamic | GET /qris/dynamic/:reference | POST /qris/dynamic/:reference/cancel — mode sensor QRIS push-only.")
 	if err := srv.App().Listen(srv.ListenAddr()); err != nil {
 		fmt.Fprintf(os.Stderr, "server: %s\n", err)
 		os.Exit(1)
